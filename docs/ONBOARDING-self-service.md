@@ -2,6 +2,10 @@
 
 面向业务仓维护者与 agent。D3 是本仓提供的 GitHub Actions 部署模板；接入前先决定谁有权发布，再按步骤操作。以下命令在业务仓根目录执行；所有 `<...>` 都要替换为本仓实值，不要把密钥写进仓库。
 
+### fordeal 上的业务仓
+
+如果你接的是 fordeal 主机上的业务仓，先看已有试点：首批 7 个仓（token-stats、lark-provisioner、video-understand-api-cloud、key-proxy、AdCommentsPlatform、duola-api-proxy、MultiSearchSystem）已按本文接入，各自的参照 PR 见 [ci-templates#115 的进展评论](https://github.com/zlxlabs/ci-templates/issues/115#issuecomment-7309770297)。这批仓共用同一台目标主机、同一个 SSH 用户和同一把既有部署钥（经用户确认，不再逐仓生成新钥），所以第 3 步的 `DEPLOY_HOST_IP` 与私钥路径就沿用该评论记录的值。目标主机地址、SSH 用户名与部署钥文件名统一从该评论取，不写进本文、也不复制进业务仓文档。
+
 ## 1. 选部署 lane
 
 - 一个自建镜像、一次部署：使用 `zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2`。
@@ -27,6 +31,8 @@ name: deploy
 on:
   push:
     branches: [main]
+    # 可选 paths-ignore（见第 4 步）：只忽略确知不影响部署的路径，绝不能忽略 .github/**
+  workflow_dispatch:  # 手动补发口：workflow 或参数调整后不必靠空提交触发
 jobs:
   ship:
     uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
@@ -37,14 +43,18 @@ jobs:
       deploy_dir: <server-deploy-dir>
       healthcheck_url: <http-health-url>
       ci_templates_ref: v2
-    secrets: &deploy_secrets
+    secrets:
       ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
       ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
       SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
       KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
       CI_TEMPLATES_PAT: ${{ secrets.CI_TEMPLATES_PAT }}
+      # 可选：仓里没配也能跑，配了才发部署告警
+      FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}
 ```
+
+低风险片段同时保留 `workflow_dispatch`：合并 push 是默认通道，手动补发是备用通道，两者都走同一套部署与探针逻辑。
 
 高风险 caller 必须只有手动触发；不要保留 `push`：
 
@@ -69,17 +79,19 @@ jobs:
       KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
       CI_TEMPLATES_PAT: ${{ secrets.CI_TEMPLATES_PAT }}
+      # 可选：仓里没配也能跑，配了才发部署告警
+      FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}
 ```
 
 在该业务仓 `AGENTS.md` 明确写：**部署只能由用户触发；agent 不得自行触发 workflow_dispatch**。只有用户本人点 GitHub Actions 的 Run workflow，或用户在当前会话明确指示，才可以发布。不要用 GitHub Environment 的 required reviewers 替代这条规则：zlxlabs 是 Free 组织，私有仓 required reviewers 因套餐限制无法配置（API 返回 422）；升级 Team 后可用 Environment required reviewers 作为额外审批闸，但仍应保留仓内角色约定。
 
-检查触发器并按风险判据验收：
+检查触发器并按风险判据验收（PyYAML 会把 `on` 读到布尔键 `True`，所以取 `on` 失败时回退 `True`；不要去装 yq）：
 
 ```sh
-yq '.on // ."on"' .github/workflows/deploy.yml
+python3 -c "import yaml;d=yaml.safe_load(open('.github/workflows/deploy.yml'));print(d.get('on', d.get(True)))"
 ```
 
-判据：低风险只监听默认分支 push；高风险仅出现 `workflow_dispatch`，且 `AGENTS.md` 有用户触发限制。
+判据：低风险同时出现默认分支 `push` 和 `workflow_dispatch`；高风险只出现 `workflow_dispatch`、没有 `push`，且 `AGENTS.md` 有用户触发限制。
 
 ## 3. 配置 secrets
 
@@ -89,7 +101,7 @@ yq '.on // ."on"' .github/workflows/deploy.yml
 DEPLOY_HOST_IP='<tailscale-ip>' scripts/set-fleet-secrets.sh <owner/repo> [ssh_key_path]
 ```
 
-`DEPLOY_HOST_IP` 必须是 runner 可达的 Tailscale IP/MagicDNS；可选第二参数为 SSH 私钥路径。执行前核对目标仓与 host；完成后在业务仓 Settings → Secrets and variables → Actions 确认所需 secret 值已配置（只确认非空，不打印值）。自托管 runner 不需要 `TS_AUTHKEY` / `CI_TEMPLATES_PAT`，但 caller 仍须照常映射这两个 secret，因为 reusable workflow 的 secrets 接口要求显式传入。六个 secret 逐个映射，不使用 `secrets: inherit`。
+`DEPLOY_HOST_IP` 必须是 runner 可达的 Tailscale IP/MagicDNS；可选第二参数为 SSH 私钥路径。执行前核对目标仓与 host；完成后在业务仓 Settings → Secrets and variables → Actions 确认所需 secret 值已配置（只确认非空，不打印值）。自托管 runner 不需要 `TS_AUTHKEY` / `CI_TEMPLATES_PAT`，但 caller 仍须照常映射这两个 secret，因为 reusable workflow 的 secrets 接口要求显式传入。六个必需 secret（`ACR_USERNAME`、`ACR_PASSWORD`、`SSH_DEPLOY_KEY`、`KNOWN_HOSTS`、`TS_AUTHKEY`、`CI_TEMPLATES_PAT`）逐个映射，外加可选的 `FEISHU_CI_WEBHOOK`（`required: false`：仓里没配也能部署，配了才发部署告警，取不到值时通知层打 warning 后跳过）。不使用 `secrets: inherit`。
 
 ## 4. 核对 caller 与 compose
 
