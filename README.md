@@ -158,7 +158,7 @@ fail-loud，但「不碰 live」只对改 live 之前的失败成立，按失败
 
 ## 调用方（每服务 ~10 行）
 
-把 `examples/caller-workflow.yml` 放进服务仓 `.github/workflows/deploy.yml`：
+把 `examples/caller-workflow.yml` 放进服务仓 `.github/workflows/deploy.yml`；新仓按步骤接入见[业务仓自助接入 D3 指引](docs/ONBOARDING-self-service.md)。
 
 ```yaml
 on:
