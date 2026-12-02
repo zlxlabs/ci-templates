@@ -196,7 +196,20 @@ jobs:
           build_args_dir="$RUNNER_TEMP/d3-release.build-args"
           trap 'rm -rf -- "$build_args_dir"' EXIT
           builds_file="$RUNNER_TEMP/d3-release.builds"
+          build_script="$RUNNER_TEMP/ci-templates/scripts/push_to_acr.sh"
           alias_script="$RUNNER_TEMP/ci-templates/scripts/push_alias_to_acr.sh"
+          has_build_args=
+          for args_file in "$build_args_dir"/*.args; do
+            [[ -f "$args_file" && -s "$args_file" ]] || continue
+            has_build_args=1
+            break
+          done
+          if [[ "$has_build_args" == 1 ]] && ! {
+            grep -q 'BUILD_ARGS_FILE' "$build_script" && grep -q 'VERIFY_BUILD_ARGS_LABEL' "$build_script"
+          }; then
+            echo '::error::legacy-build-script-ignores-build-args: select a ci_templates_ref with build argument and immutable label support' >&2
+            exit 1
+          fi
           verify_alias=0
           has_aliases="$(awk -F '\t' '$1 == "build" && $6 ~ /,/ { print 1; exit }' "$builds_file")"
           if [[ "$has_aliases" == 1 ]]; then
@@ -205,11 +218,10 @@ jobs:
             else
               [[ $? == 1 ]] || exit 1
               # Refuse the legacy alias protocol before publishing any image in the release.
-              for args_file in "$build_args_dir"/*.args; do
-                [[ -f "$args_file" ]] || continue
+              if [[ "$has_build_args" == 1 ]]; then
                 echo '::error::old-alias-script-with-build-args: select a ci_templates_ref with immutable alias verification' >&2
                 exit 1
-              done
+              fi
             fi
           fi
           while IFS=$'\t' read -r kind build_alias build_context dockerfile canonical publish_names; do
@@ -218,7 +230,7 @@ jobs:
             [[ -f "$build_args_file" ]] || build_args_file=""
             IMAGE_NAME="$canonical" BUILD_CONTEXT="$build_context" DOCKERFILE="$dockerfile" \
               BUILD_ARGS_FILE="$build_args_file" VERIFY_BUILD_ARGS_LABEL=1 \
-              bash "$RUNNER_TEMP/ci-templates/scripts/push_to_acr.sh"
+              bash "$build_script"
             IFS=',' read -ra names <<< "$publish_names"
             for image_name in "${names[@]:1}"; do
               [[ -n "$image_name" ]] || continue

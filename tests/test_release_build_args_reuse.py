@@ -194,3 +194,45 @@ esac
         assert _recorded_argv(tmp_path)[1:] == [
             ["push", source], ["tag", source, target], ["alias-script", source, target], ["push", target],
         ]
+
+
+@pytest.mark.parametrize("supported_marker", ["BUILD_ARGS_FILE", "VERIFY_BUILD_ARGS_LABEL"])
+def test_release_build_step_rejects_legacy_build_script_with_args(tmp_path, supported_marker):
+    workflow = SCRIPT.parents[1] / ".github/workflows/build-deploy-release.yml"
+    steps = {step["name"]: step.get("run") for step in yaml.safe_load(workflow.read_text())["jobs"]["release"]["steps"]}
+    scripts = tmp_path / "ci-templates" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / NORMALIZER.name).symlink_to(NORMALIZER)
+    (scripts / SCRIPT.name).write_text(
+        f': "${{{supported_marker}:-}}"\n' '"$DOCKER_BIN" build -t "$IMAGE_NAME" "$BUILD_CONTEXT"\n'
+    )
+    docker = _write_fake_docker(tmp_path, "exit 0\n")
+    images = valid_images()
+    # Only the later artifact has arguments; even the first build must not start.
+    images[1]["build_args"] = {"FLAVOR": "public-value"}
+    env = {
+        "PATH": f"{docker.parent}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_WORKSPACE": str(tmp_path), "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "IMAGES_JSON": json.dumps(images), "PROBES_JSON": '[{"url":"http://localhost/health"}]',
+        "FILES_JSON": "[]", "DOCKER_BIN": "docker",
+    }
+    normalize = ["bash", "-c", steps["Validate and normalize release declaration"]]
+    build = ["bash", "-c", steps["Build and push each unique image artifact"]]
+    subprocess.run(normalize, env=env, cwd=tmp_path, check=True)
+    assert (tmp_path / "d3-release.builds").read_bytes() == (
+        b"D3_RELEASE_BUILDS=1\nbuild\tfrontend\t.\tDockerfile\tfrontend\tfrontend\n"
+        b"build\tbackend\tservices/api\tDockerfile\tbackend\tbackend\n"
+    )
+    args_dir = tmp_path / "d3-release.build-args"
+    assert (args_dir / "backend.args").read_bytes() == b"FLAVOR=public-value\n"
+    result = subprocess.run(build, env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "legacy-build-script-ignores-build-args" in result.stderr
+    assert not (tmp_path / "docker-argv.log").exists()
+    assert not args_dir.exists()
+
+    del images[1]["build_args"]
+    subprocess.run(normalize, env=env | {"IMAGES_JSON": json.dumps(images)}, cwd=tmp_path, check=True)
+    assert not list(args_dir.glob("*.args"))
+    subprocess.run(build, env=env, cwd=tmp_path, check=True)
+    assert _all_recorded_argv(tmp_path) == [["build", "-t", "frontend", "."], ["build", "-t", "backend", "services/api"]]
