@@ -112,7 +112,9 @@ def test_build_args_are_sorted_and_written_only_for_the_canonical_image(tmp_path
     alias = dict(frontend, image_name="frontend-alias", build_args=dict(reversed(args.items())))
     images = [frontend, alias, backend]
 
-    result, manifest, builds = run_normalizer(tmp_path, images)
+    result, manifest, builds = run_normalizer(
+        tmp_path, [{key: value for key, value in image.items() if key != "build_args"} for image in images]
+    )
     assert result.returncode == 0, result.stderr
     before = manifest.read_bytes(), builds.read_bytes()
     assert not list(tmp_path.rglob("*.args"))
@@ -150,6 +152,26 @@ def test_invalid_build_args_are_rejected_even_without_an_output_dir(tmp_path, ar
     assert result.returncode == 2
     assert "invalid-release-build-args: image 0.build_args" in result.stderr
     assert error in result.stderr
+    assert not manifest.exists() and not builds.exists()
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_rejects_unicode_controls_and_line_separators_in_build_args(tmp_path, separator):
+    images = valid_images()
+    images[0]["build_args"] = {"ARG": f"before{separator}after"}
+    args_dir = tmp_path / "args"
+    result, manifest, builds = run_normalizer(tmp_path, images, build_args_dir=args_dir)
+    assert result.returncode == 2
+    assert "invalid-release-build-args: image 0.build_args.ARG" in result.stderr
+    assert not manifest.exists() and not builds.exists() and not args_dir.exists()
+
+
+def test_nonempty_build_args_require_an_output_dir(tmp_path):
+    images = valid_images()
+    images[1]["build_args"] = {"ARG": ""}
+    result, manifest, builds = run_normalizer(tmp_path, images)
+    assert result.returncode == 2
+    assert "invalid-release-build-args: --build-args-dir is required" in result.stderr
     assert not manifest.exists() and not builds.exists()
 
 

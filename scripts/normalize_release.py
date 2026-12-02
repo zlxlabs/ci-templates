@@ -28,6 +28,7 @@ import re
 import stat
 import sys
 import tarfile
+import unicodedata
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import urlsplit
@@ -152,9 +153,14 @@ def _validate_image(raw: object, index: int) -> Image:
             raise ValidationError(f"{label}.{key} is reserved")
         if not key.startswith("NEXT_PUBLIC_") and SENSITIVE_BUILD_ARG_RE.search(key):
             raise ValidationError(f"{label}.{key} looks sensitive; only public build arguments are allowed")
-        if not isinstance(value, str) or CONTROL_RE.search(value) or len(value) > 2048:
+        if (
+            not isinstance(value, str)
+            or len(value) > 2048
+            or CONTROL_RE.search(value)
+            or any(unicodedata.category(ch) in {"Cc", "Zl", "Zp"} for ch in value)
+        ):
             raise ValidationError(
-                f"{label}.{key} must be a string of at most 2048 characters without control characters"
+                f"{label}.{key} must be a string of at most 2048 characters without control or line separator characters"
             )
     return {
         "image_name": image_name,
@@ -366,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
         probes_raw = json.loads(args.probes_json)
         files_raw = json.loads(args.files_json)
         images, probes, builds = normalize(images_raw, probes_raw)
+        if args.build_args_dir is None and any(image["build_args"] for image in images):
+            raise ValidationError("invalid-release-build-args: --build-args-dir is required for non-empty build_args")
         files = _validate_files(files_raw, args.repo_root)
         if files:
             if args.files_tar_out is None:

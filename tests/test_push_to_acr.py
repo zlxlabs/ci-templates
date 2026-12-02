@@ -1,5 +1,6 @@
 """Contract tests for the ACR image publisher's bounded retries."""
 
+import hashlib
 import os
 import shlex
 import subprocess
@@ -87,7 +88,11 @@ def _recorded_argv(tmp_path: Path) -> list[list[str]]:
     ]
 
 
-def test_existing_sha_is_pulled_without_build_or_acr_push(tmp_path):
+@pytest.mark.parametrize("args_file", [None, ""])
+def test_existing_sha_is_pulled_without_build_or_acr_push(tmp_path, monkeypatch, args_file):
+    monkeypatch.delenv("BUILD_ARGS_FILE", raising=False)
+    if args_file is not None:
+        monkeypatch.setenv("BUILD_ARGS_FILE", args_file)
     (tmp_path / "manifest-present").touch()
     docker = _write_fake_docker(
         tmp_path,
@@ -169,6 +174,7 @@ def test_normalized_build_args_reach_docker_as_literal_argv(tmp_path, local_regi
     index = unset.index("GIT_SHA=abc123") + 1
     assert configured == unset[:index] + [
         "--build-arg", "EMPTY=", "--build-arg", r"LABEL=  $foo a;b\tail=x  ",
+        "--label", f"io.zlxlabs.build_args_sha256={hashlib.sha256(args_file.read_bytes()).hexdigest()}",
     ] + unset[index:]
 
 

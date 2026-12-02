@@ -206,18 +206,22 @@ probe_acr_sha() {
   return 2
 }
 
-extra_build_args=()
+extra_build_options=()
+BUILD_ARGS_SHA256=""
 if [[ -n "${BUILD_ARGS_FILE:-}" && -f "$BUILD_ARGS_FILE" ]]; then
+  BUILD_ARGS_SHA256="$(sha256sum < "$BUILD_ARGS_FILE")"
+  BUILD_ARGS_SHA256="${BUILD_ARGS_SHA256%% *}"
   while IFS= read -r line || [[ -n "$line" ]]; do
-    extra_build_args+=(--build-arg "$line")
+    extra_build_options+=(--build-arg "$line")
   done < "$BUILD_ARGS_FILE"
+  extra_build_options+=(--label "io.zlxlabs.build_args_sha256=${BUILD_ARGS_SHA256}")
 fi
 
 build_classic_docker_image() {
   "$DOCKER_BIN" build \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_args[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     "${BUILD_CONTEXT}"
@@ -239,7 +243,7 @@ build_registry_cached_image() {
     --builder "$BUILDER_NAME" \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_args[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     --cache-from "type=registry,ref=${CACHE_REF}" \
@@ -256,8 +260,18 @@ sha_ref="${ACR_IMAGE}:${GIT_SHA}"
 sha_exists=0
 if probe_acr_sha "$sha_ref"; then
   sha_exists=1
-  echo "[push] ACR tag already exists → reuse: ${sha_ref}"
+  if [[ -z "$BUILD_ARGS_SHA256" ]]; then
+    echo "[push] ACR tag already exists → reuse: ${sha_ref}"
+  fi
   "$DOCKER_BIN" pull "$sha_ref"
+  if [[ -n "$BUILD_ARGS_SHA256" ]]; then
+    existing_digest="$("$DOCKER_BIN" image inspect --format '{{index .Config.Labels "io.zlxlabs.build_args_sha256"}}' "$sha_ref")"
+    if [[ "$existing_digest" != "$BUILD_ARGS_SHA256" ]]; then
+      echo "::error::build-args-sha-mismatch: immutable tag ${sha_ref} has different or unverified build arguments; rebuild with a new commit" >&2
+      exit 1
+    fi
+    echo "[push] ACR tag and build arguments match → reuse: ${sha_ref}"
+  fi
 else
   probe_rc=$?
   if [ "$probe_rc" -ne 1 ]; then
