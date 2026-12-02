@@ -1039,7 +1039,7 @@ def test_remote_script_path_is_unique_per_run():
     assert "REMOTE_SCRIPT" in text, "expected a REMOTE_SCRIPT variable naming the unique remote path"
     assert '${REMOTE_SCRIPT}' in text or "$REMOTE_SCRIPT" in text
 
-    # used-then-deleted: cleanup targets the directory of both uploaded scripts.
+    # used-then-deleted: the remote script must be cleaned up after execution.
     assert 'REMOTE_SCRIPT="${REMOTE_DIR}/pull_and_deploy.sh"' in text
     assert "bash '${REMOTE_SCRIPT}'; rc=\\$?; rm -rf -- '${REMOTE_DIR}'" in text
 
@@ -1247,9 +1247,18 @@ def test_local_image_passed_through_to_remote_script():
 
 
 def test_orphaned_remote_script_cleaned_up_when_retries_exhausted():
-    # If the transfer fails before bash runs, the temporary directory must
-    # still be cleaned up on the final attempt, without masking the SSH error.
+    # P2-B (codex review round 5): REMOTE_DIR's path is fixed for the whole
+    # job (constructed once before the retry loop, not per-attempt), so if
+    # scp/ssh keep failing at the transport layer (rc=255) across every
+    # retry, the remote script never gets a chance to run its own cleanup,
+    # and nothing else ever removes the orphaned /tmp directory once retries
+    # are exhausted. A best-effort ssh rm -rf cleanup must run right before the
+    # final give-up `exit 1` in the "attempt >= max_attempts" branch.
     text = WORKFLOW.read_text()
+    assert "rm -rf -- '${REMOTE_DIR}'" in text, (
+        "must best-effort clean up the orphaned REMOTE_DIR on the host "
+        "when transport retries are exhausted"
+    )
     idx_giveup = text.index("SSH transport failed after ${max_attempts} attempts (rc=255)")
     idx_cleanup = text.index("rm -rf -- '${REMOTE_DIR}'", idx_giveup)
     idx_exit1 = text.index("exit 1", idx_giveup)
