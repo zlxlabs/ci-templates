@@ -172,7 +172,7 @@ def remap(value):
         '/tmp/pull_and_deploy.', root + '/pull_and_deploy.').replace('/var/lock/fleet-deploy.lock', os.environ['HOST_LOCK'])
 if Path(sys.argv[0]).name == 'ssh':
     os.execvp('bash', ['bash', '-c', remap(sys.argv[-1])])
-dest = remap(sys.argv[-1].split(':', 1)[1])
+dest = os.path.join(os.environ['HOME'], remap(sys.argv[-1].split(':', 1)[1]))
 for source in sys.argv[1:-1]:
     if Path(source).is_file():
         shutil.copyfile(source, Path(dest) / Path(source).name if dest.endswith('/') else dest)
