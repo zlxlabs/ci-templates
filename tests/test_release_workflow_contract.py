@@ -8,6 +8,8 @@ import subprocess
 import pytest
 import yaml
 
+from test_push_alias import SCRIPT as ALIAS_PUSHER
+from test_push_to_acr import SCRIPT as BUILD_PUSHER, _all_recorded_argv, _write_fake_docker
 from test_release_input import SCRIPT as NORMALIZER, valid_images
 
 WORKFLOW = Path(__file__).parents[1] / ".github" / "workflows" / "build-deploy-release.yml"
@@ -636,7 +638,8 @@ def test_release_workflow_hands_only_current_canonical_build_args_to_push(tmp_pa
         normalizer.symlink_to(NORMALIZER)
         images[0]["build_args"] = {"NEXT_PUBLIC_API_URL": "https://public.example"}
     (scripts / "push_to_acr.sh").write_text(
-        'printf "%s=%s\\n" "$IMAGE_NAME" "${BUILD_ARGS_FILE:-}" >> "$RUNNER_TEMP/push.env"\n'
+        'printf "%s=%s verify=%s\\n" "$IMAGE_NAME" "${BUILD_ARGS_FILE:-}" "${VERIFY_BUILD_ARGS_LABEL:-}" '
+        '>> "$RUNNER_TEMP/push.env"\n'
     )
     args_dir = tmp_path / "d3-release.build-args"
     args_dir.mkdir()
@@ -654,9 +657,66 @@ def test_release_workflow_hands_only_current_canonical_build_args_to_push(tmp_pa
         assert frontend_file.read_bytes() == b"NEXT_PUBLIC_API_URL=https://public.example\n"
     subprocess.run(["bash", "-c", build["run"]], cwd=tmp_path, env=env, check=True)
     assert (tmp_path / "push.env").read_text() == (
-        f"frontend={'' if legacy_ref else frontend_file}\nbackend=\n"
+        f"frontend={'' if legacy_ref else frontend_file} verify=1\nbackend= verify=1\n"
     )
     assert not args_dir.exists()
+
+
+@pytest.mark.parametrize("failure", ["build-args-sha-mismatch", "alias-target-immutable-mismatch"])
+def test_release_build_step_stops_before_tag_or_push_for_existing_artifact_conflicts(tmp_path, failure):
+    steps = {step["name"]: step for step in load()[0]["jobs"]["release"]["steps"]}
+    scripts = tmp_path / "ci-templates" / "scripts"
+    scripts.mkdir(parents=True)
+    for script in (NORMALIZER, BUILD_PUSHER, ALIAS_PUSHER):
+        (scripts / script.name).symlink_to(script)
+
+    frontend = valid_images()[0] | {"build_alias": "frontend"}
+    images = [frontend, frontend | {"image_name": "worker"}]
+    docker = _write_fake_docker(tmp_path, r'''case "$1" in
+  image)
+    if [[ "$4" == '{{.Id}}' ]]; then
+      case "$5" in
+        */frontend:*) echo sha256:source ;;
+        */worker:*) echo sha256:other ;;
+        *) exit 99 ;;
+      esac
+    else
+      printf '%s\n' "$STORED_LABEL"
+    fi ;;
+  pull|tag|push) exit 0 ;;
+  *) exit 99 ;;
+esac
+''')
+    (tmp_path / "manifest-present").touch()
+    env = {
+        "PATH": f"{docker.parent}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"), "IMAGES_JSON": json.dumps(images),
+        "PROBES_JSON": '[{"url":"http://localhost/health"}]', "FILES_JSON": "[]",
+        "ACR_REGISTRY": "registry.example", "ACR_NAMESPACE": "namespace", "GIT_SHA": "abc123",
+        "DOCKER_BIN": "docker", "STORED_LABEL": "a" * 64 if failure == "build-args-sha-mismatch" else "",
+    }
+    normalize = steps["Validate and normalize release declaration"]["run"]
+    subprocess.run(["bash", "-c", normalize], env=env, cwd=tmp_path, check=True)
+    assert (tmp_path / "d3-release.builds").read_bytes() == b"build\tfrontend\t.\tDockerfile\tfrontend\tfrontend,worker\n"
+    assert not (tmp_path / "d3-release.build-args" / "frontend.args").exists()
+
+    build = steps["Build and push each unique image artifact"]["run"]
+    result = subprocess.run(["bash", "-c", build], env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert failure in result.stderr
+    source = "registry.example/namespace/frontend:abc123"
+    target = "registry.example/namespace/worker:abc123"
+    expected = [
+        ["manifest", "inspect", source], ["pull", source],
+        ["image", "inspect", "--format", '{{index .Config.Labels "io.zlxlabs.build_args_sha256"}}', source],
+    ]
+    if failure == "alias-target-immutable-mismatch":
+        expected += [
+            ["image", "inspect", "--format", "{{.Id}}", source], ["manifest", "inspect", target],
+            ["pull", target], ["image", "inspect", "--format", "{{.Id}}", target],
+        ]
+    assert _all_recorded_argv(tmp_path)[3:] == expected
 
 
 def test_release_files_tar_is_optional_fourth_transfer_after_always_sent_library():

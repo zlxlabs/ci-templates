@@ -5,6 +5,11 @@
 # with the git SHA so deploys and rollbacks pin an exact, immutable artifact.
 set -euo pipefail
 
+if [[ -n "${BUILD_ARGS_FILE:-}" && ! -f "$BUILD_ARGS_FILE" ]]; then
+  echo "::error::missing-build-args-file: BUILD_ARGS_FILE must point to a regular file" >&2
+  exit 1
+fi
+
 : "${ACR_REGISTRY:?ACR_REGISTRY required}"
 : "${ACR_NAMESPACE:?ACR_NAMESPACE required}"
 : "${IMAGE_NAME:?IMAGE_NAME required}"
@@ -208,7 +213,7 @@ probe_acr_sha() {
 
 extra_build_options=()
 BUILD_ARGS_SHA256=""
-if [[ -n "${BUILD_ARGS_FILE:-}" && -f "$BUILD_ARGS_FILE" ]]; then
+if [[ -n "${BUILD_ARGS_FILE:-}" ]]; then
   BUILD_ARGS_SHA256="$(sha256sum < "$BUILD_ARGS_FILE")"
   BUILD_ARGS_SHA256="${BUILD_ARGS_SHA256%% *}"
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -260,13 +265,13 @@ sha_ref="${ACR_IMAGE}:${GIT_SHA}"
 sha_exists=0
 if probe_acr_sha "$sha_ref"; then
   sha_exists=1
-  if [[ -z "$BUILD_ARGS_SHA256" ]]; then
+  if [[ -z "${BUILD_ARGS_FILE:-}" && "${VERIFY_BUILD_ARGS_LABEL:-}" != 1 ]]; then
     echo "[push] ACR tag already exists → reuse: ${sha_ref}"
   fi
   "$DOCKER_BIN" pull "$sha_ref"
-  if [[ -n "$BUILD_ARGS_SHA256" ]]; then
-    existing_digest="$("$DOCKER_BIN" image inspect --format '{{index .Config.Labels "io.zlxlabs.build_args_sha256"}}' "$sha_ref")"
-    if [[ "$existing_digest" != "$BUILD_ARGS_SHA256" ]]; then
+  if [[ -n "${BUILD_ARGS_FILE:-}" || "${VERIFY_BUILD_ARGS_LABEL:-}" == 1 ]]; then
+    actual_label="$("$DOCKER_BIN" image inspect --format '{{index .Config.Labels "io.zlxlabs.build_args_sha256"}}' "$sha_ref")"
+    if [[ "$actual_label" != "$BUILD_ARGS_SHA256" ]]; then
       echo "::error::build-args-sha-mismatch: immutable tag ${sha_ref} has different or unverified build arguments; rebuild with a new commit" >&2
       exit 1
     fi
