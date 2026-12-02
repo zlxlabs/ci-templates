@@ -13,6 +13,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ACR = "registry.example.com/ns/demo"
 DIGEST = "sha256:" + "d" * 64
 SEED_LOG = "[deploy] seeded baseline from running container"
+ONEOFF_LABEL = '{{index .Config.Labels "com.docker.compose.oneoff"}}'
 DOCKER = '''#!/usr/bin/env python3
 import fcntl, json, os, sys
 from pathlib import Path
@@ -42,9 +43,16 @@ match args:
                 pass
             else:
                 sys.exit('baseline query did not hold HOST_LOCK')
-        print({'none': '', 'multi': 'cid-old\\ncid-other'}.get(case, 'cid-old'))
+        print({'none': '', 'multi': 'cid-old\\ncid-other', 'oneoff-only': 'cid-oneoff',
+               'mixed': 'cid-oneoff\\ncid-old', 'label-failed': 'cid-old\\ncid-oneoff'}.get(case, 'cid-old'))
+    case ['inspect', '--format', '{{index .Config.Labels "com.docker.compose.oneoff"}}', cid]:
+        if case == 'label-failed' and cid == 'cid-oneoff':
+            sys.exit('container disappeared before inspect')
+        print({'oneoff-only': 'True', 'mixed': 'true'}[case] if cid == 'cid-oneoff' else 'False')
     case ['inspect', '--format', '{{.Image}}', 'cid-old']:
         print(current.read_text())
+    case ['inspect', '--format', '{{.Image}}', 'cid-oneoff']:
+        print('sha256:old' if case == 'oneoff-only' else 'sha256:oneoff')
     case ['image', 'inspect', '--format', '{{range .RepoDigests}}{{println .}}{{end}}', 'sha256:old']:
         print({'local': '', 'other-repo': acr + '-unrelated@' + digest,
                'multi-digest': old_ref + '\\n' + acr + '@sha256:' + 'e' * 64}.get(case, old_ref))
@@ -157,6 +165,59 @@ exec {shutil.which('mv')} "$@"
     assert (tmp_path / 'running').read_text() == 'sha256:new'
     if existing:
         assert '"config", "--format"' not in (tmp_path / 'docker.jsonl').read_text()
+
+
+@pytest.mark.parametrize(('case', 'ids', 'reason'), [
+    ('oneoff-only', ['cid-oneoff'], 'seeded-baseline-skipped-oneoff'),
+    ('label-failed', ['cid-old', 'cid-oneoff'], 'could not inspect the Compose oneoff label'),
+])
+def test_oneoff_or_uninspectable_candidates_do_not_seed(tmp_path, host, case, ids, reason):
+    env, state = host
+    if case == 'oneoff-only':
+        (tmp_path / 'running').unlink()  # The official service is stopped.
+    result = deploy(env | {'MOCK_CASE': case})
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert f'::warning::running-container baseline not seeded: {reason}' in result.stderr
+    assert 'no previous good tag to roll back to' in result.stdout
+    assert json.loads((tmp_path / 'at-forward-pull.json').read_text()) == {}
+    assert not list(state.glob('last_good_*'))
+    calls = [json.loads(line) for line in (tmp_path / 'docker.jsonl').read_text().splitlines()]
+    assert [argv for argv in calls if argv[0] in ('inspect', 'image', 'pull')] == [
+        *[['inspect', '--format', ONEOFF_LABEL, cid] for cid in ids],
+        ['pull', f'{ACR}:next123'],
+    ]
+
+
+def test_running_service_with_oneoff_seeds_only_the_official_image(tmp_path, host):
+    env, state = host
+    result = deploy(env | {'MOCK_CASE': 'mixed'})
+    assert_rolled_back(tmp_path, state, result, 'pre-d3-old123')
+    calls = [json.loads(line) for line in (tmp_path / 'docker.jsonl').read_text().splitlines()]
+    assert [argv for argv in calls if argv[0] == 'inspect'] == [
+        ['inspect', '--format', ONEOFF_LABEL, 'cid-oneoff'],
+        ['inspect', '--format', ONEOFF_LABEL, 'cid-old'],
+        ['inspect', '--format', '{{.Image}}', 'cid-old'],
+    ]
+
+
+def test_module_removed_at_host_lock_warns_without_seeding(tmp_path, host):
+    env, state = host
+    script = tmp_path / 'pull_and_deploy.sh'
+    module = tmp_path / 'seed_baseline.sh'
+    shutil.copyfile(SCRIPTS / script.name, script)
+    shutil.copyfile(SCRIPTS / module.name, module)
+    executable(tmp_path / 'flock', f'''#!/bin/bash
+set -e
+if [[ $* == 9 ]]; then rm -- "{module}"; fi
+exec "{shutil.which('flock')}" "$@"
+''')
+    result = deploy(env, script)
+    assert not module.exists()
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert '::warning::running-container baseline not seeded: seed_baseline.sh module unavailable' in result.stderr
+    assert 'no previous good tag to roll back to' in result.stdout
+    assert json.loads((tmp_path / 'at-forward-pull.json').read_text()) == {}
+    assert not list(state.glob('last_good_*'))
 
 
 @pytest.mark.parametrize('deferred', [False, True])

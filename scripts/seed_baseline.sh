@@ -4,7 +4,8 @@ seed_baseline_warning() {
 }
 
 seed_baseline_from_running_container() {
-  local service_name cid running_image_id entries entry candidate_digest="" matches=0 ref rev seed_tag
+  local service_name container_ids cid oneoff running_image_id entries entry candidate_digest="" matches=0 ref rev seed_tag
+  local -a service_cids=()
   local LC_ALL=C
 
   # Compose service names need not match IMAGE_NAME. Resolve the service that
@@ -21,14 +22,31 @@ for name, config in json.load(sys.stdin)["services"].items():
     seed_baseline_warning 'could not resolve exactly one Compose service for the deploy image'
     return
   fi
-  if ! cid="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running -- "$service_name" 2>/dev/null)"; then
+  if ! container_ids="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running -- "$service_name" 2>/dev/null)"; then
     seed_baseline_warning 'Compose query for running containers failed'
     return
   fi
-  if [[ -z "$cid" || "$cid" == *$'\n'* ]]; then
-    seed_baseline_warning 'expected exactly one running container for the Compose service'
+  # Compose's status filter can include containers started by `compose run`.
+  while IFS= read -r cid; do
+    [[ -n "$cid" ]] || continue
+    if ! oneoff="$("$DOCKER_BIN" inspect --format '{{index .Config.Labels "com.docker.compose.oneoff"}}' "$cid" 2>/dev/null)"; then
+      seed_baseline_warning 'could not inspect the Compose oneoff label on a running container'
+      return
+    fi
+    case "$oneoff" in
+      True|true) continue ;;
+    esac
+    service_cids+=("$cid")
+  done <<< "$container_ids"
+  if (( ${#service_cids[@]} == 0 )) && [[ -n "$container_ids" ]]; then
+    seed_baseline_warning 'seeded-baseline-skipped-oneoff: only one-off containers are running for the Compose service'
     return
   fi
+  if (( ${#service_cids[@]} != 1 )); then
+    seed_baseline_warning 'expected exactly one running container for the Compose service after excluding one-off containers'
+    return
+  fi
+  cid="${service_cids[0]}"
   if ! running_image_id="$("$DOCKER_BIN" inspect --format '{{.Image}}' "$cid" 2>/dev/null)" || [[ -z "$running_image_id" ]]; then
     seed_baseline_warning 'could not inspect the running container image ID'
     return

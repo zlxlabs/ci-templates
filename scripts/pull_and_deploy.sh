@@ -620,8 +620,10 @@ do_deploy() {
   local seed_module="$(dirname -- "${BASH_SOURCE[0]}")/seed_baseline.sh"
   if [[ -e "$GOOD_TAG_FILE" || -L "$GOOD_TAG_FILE" || -e "$GOOD_DIGEST_FILE" || -L "$GOOD_DIGEST_FILE" ]]; then
     echo '::warning::running-container baseline not seeded: last-good state already exists' >&2
-  elif { [[ -r "$seed_module" ]] && . "$seed_module"; } || declare -F seed_baseline_from_running_container >/dev/null; then
+  elif { [[ ! -r "$seed_module" ]] || . "$seed_module"; } && declare -F seed_baseline_from_running_container >/dev/null; then
     seed_baseline_from_running_container
+  else
+    echo '::warning::running-container baseline not seeded: seed_baseline.sh module unavailable' >&2
   fi
 
   if [ "$prev_good" = "$GIT_SHA" ]; then
