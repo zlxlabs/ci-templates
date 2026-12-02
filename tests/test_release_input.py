@@ -6,11 +6,16 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "normalize_release.py"
 
 
-def run_normalizer(tmp_path, images, probes=None, files=None, repo_root=None, files_tar_out=None):
+def run_normalizer(
+    tmp_path, images, probes=None, files=None, repo_root=None, files_tar_out=None,
+    build_args_dir=None,
+):
     manifest = tmp_path / "release.manifest"
     builds = tmp_path / "builds.manifest"
     cmd = [
@@ -32,6 +37,8 @@ def run_normalizer(tmp_path, images, probes=None, files=None, repo_root=None, fi
         cmd += ["--repo-root", str(repo_root)]
     if files_tar_out is not None:
         cmd += ["--files-tar-out", str(files_tar_out)]
+    if build_args_dir is not None:
+        cmd += ["--build-args-dir", str(build_args_dir)]
     return subprocess.run(cmd, capture_output=True, text=True), manifest, builds
 
 
@@ -96,6 +103,75 @@ def test_build_alias_deduplicates_build_and_requires_same_source(tmp_path):
     result, _, _ = run_normalizer(tmp_path, conflicting)
     assert result.returncode != 0
     assert "build_alias" in result.stderr
+
+
+def test_build_args_are_sorted_and_written_only_for_the_canonical_image(tmp_path):
+    frontend, backend = valid_images()
+    args = {"Z_EMPTY": "", "NEXT_PUBLIC_API_KEY": "public", "_LIMIT": "x" * 2048}
+    frontend.update(build_alias="shared", build_args=args)
+    alias = dict(frontend, image_name="frontend-alias", build_args=dict(reversed(args.items())))
+    images = [frontend, alias, backend]
+
+    result, manifest, builds = run_normalizer(tmp_path, images)
+    assert result.returncode == 0, result.stderr
+    before = manifest.read_bytes(), builds.read_bytes()
+    assert not list(tmp_path.rglob("*.args"))
+
+    directory = tmp_path / "args"
+    result, manifest, builds = run_normalizer(tmp_path, images, build_args_dir=directory)
+    assert result.returncode == 0, result.stderr
+    assert (manifest.read_bytes(), builds.read_bytes()) == before
+    assert list(directory.iterdir()) == [directory / "frontend.args"]
+    assert (directory / "frontend.args").read_bytes() == (
+        b"NEXT_PUBLIC_API_KEY=public\nZ_EMPTY=\n_LIMIT=" + b"x" * 2048 + b"\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "args, error",
+    [
+        (None, "must be an object"),
+        ([], "must be an object"),
+        ({"1ARG": "x"}, "invalid key name"),
+        ({"ARG\n": "x"}, "invalid key name"),
+        ({"GIT_SHA": "x"}, "is reserved"),
+        *[({key: "x"}, "looks sensitive") for key in (
+            "NPM_TOKEN", "Db_Password", "APP_PASSWD", "my_secret", "PRIVATE_KEY", "API_KEY",
+            "next_public_token",
+        )],
+        *[({"ARG": value}, "must be a string of at most 2048 characters")
+          for value in (42, "x\ny", "x\x7f", "x" * 2049)],
+    ],
+)
+def test_invalid_build_args_are_rejected_even_without_an_output_dir(tmp_path, args, error):
+    images = valid_images()
+    images[0]["build_args"] = args
+    result, manifest, builds = run_normalizer(tmp_path, images)
+    assert result.returncode == 2
+    assert "invalid-release-build-args: image 0.build_args" in result.stderr
+    assert error in result.stderr
+    assert not manifest.exists() and not builds.exists()
+
+
+def test_build_alias_requires_identical_build_args_and_treats_empty_as_omitted(tmp_path):
+    frontend = valid_images()[0]
+    images = [frontend, dict(frontend, image_name="frontend-alias", build_alias="frontend")]
+    result, manifest, builds = run_normalizer(tmp_path, images)
+    assert result.returncode == 0, result.stderr
+    before = manifest.read_bytes(), builds.read_bytes()
+
+    directory = tmp_path / "args"
+    images[1]["build_args"] = {}
+    result, manifest, builds = run_normalizer(tmp_path, images, build_args_dir=directory)
+    assert result.returncode == 0, result.stderr
+    assert (manifest.read_bytes(), builds.read_bytes()) == before
+    assert not directory.exists()
+
+    images[1]["build_args"] = {"ARG": "value"}
+    result, _, _ = run_normalizer(tmp_path, images, build_args_dir=directory)
+    assert result.returncode == 2
+    assert "invalid-release-build-args: build_alias 'frontend' has different build_args" in result.stderr
+    assert not directory.exists()
 
 
 def test_rejects_probe_injection_and_bad_status(tmp_path):

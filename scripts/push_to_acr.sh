@@ -206,11 +206,18 @@ probe_acr_sha() {
   return 2
 }
 
+extra_build_args=()
+if [[ -n "${BUILD_ARGS_FILE:-}" && -f "$BUILD_ARGS_FILE" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    extra_build_args+=(--build-arg "$line")
+  done < "$BUILD_ARGS_FILE"
+fi
+
 build_classic_docker_image() {
   "$DOCKER_BIN" build \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_args[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     "${BUILD_CONTEXT}"
@@ -232,7 +239,7 @@ build_registry_cached_image() {
     --builder "$BUILDER_NAME" \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_args[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     --cache-from "type=registry,ref=${CACHE_REF}" \
