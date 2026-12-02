@@ -9,10 +9,11 @@ small so the SSH-side script needs only bash, docker, curl and flock.
 Image entries have the following fields:
 
 ``image_name`` (required), ``build_context`` (required), ``dockerfile``
-(required), and optional ``build_alias``.  Entries sharing a build alias must
-point at the same context and Dockerfile; the first entry is built and later
-entries are published by tag only.  This is useful for worker aliases and
-prevents accidentally rebuilding the same artifact.
+(required), and optional ``build_alias`` and public ``build_args`` (never pass
+secrets). Entries sharing a build alias must point at the same context and
+Dockerfile and use identical build arguments; the first entry is built and
+later entries are published by tag only. This is useful for worker aliases
+and prevents accidentally rebuilding the same artifact.
 
 Probe entries have ``url`` and optional ``expect_status`` (default 200).
 """
@@ -27,7 +28,9 @@ import re
 import stat
 import sys
 import tarfile
+import unicodedata
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import urlsplit
 
 # Docker distribution reference path-component grammar:
@@ -55,7 +58,9 @@ IMAGE_NAME_MAX_LEN = 128
 STATUS_RE = re.compile(r"^[1-5][0-9][0-9]$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 FORBIDDEN_URL_RE = re.compile(r"[\s;|&$`(){}<>\[\]\\\"']")
-IMAGE_KEYS = frozenset({"image_name", "build_context", "dockerfile", "build_alias"})
+BUILD_ARG_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SENSITIVE_BUILD_ARG_RE = re.compile(r"SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY", re.IGNORECASE)
+IMAGE_KEYS = frozenset({"image_name", "build_context", "dockerfile", "build_alias", "build_args"})
 PROBE_KEYS = frozenset({"url", "expect_status"})
 COMPOSE_BASENAMES = frozenset(
     {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
@@ -106,13 +111,21 @@ def _relative_path(value: object, label: str) -> str:
     return value
 
 
-def _validate_image(raw: object, index: int) -> dict[str, str]:
+class Image(TypedDict):
+    image_name: str
+    build_context: str
+    dockerfile: str
+    build_alias: str
+    build_args: dict[str, str]
+
+
+def _validate_image(raw: object, index: int) -> Image:
     if not isinstance(raw, dict):
         raise ValidationError(f"image {index} must be an object")
     unknown = set(raw) - IMAGE_KEYS
     if unknown:
         raise ValidationError(f"image {index} has unknown field(s): {', '.join(sorted(unknown))}")
-    missing = IMAGE_KEYS - {"build_alias"} - set(raw)
+    missing = IMAGE_KEYS - {"build_alias", "build_args"} - set(raw)
     if missing:
         raise ValidationError(f"image {index} missing required field(s): {', '.join(sorted(missing))}")
     image_name = _text(raw.get("image_name"), f"image {index}.image_name")
@@ -129,11 +142,32 @@ def _validate_image(raw: object, index: int) -> dict[str, str]:
     build_alias = _text(build_alias, f"image {index}.build_alias")
     if not ALIAS_RE.fullmatch(build_alias):
         raise ValidationError(f"image {index}.build_alias is unsafe: {build_alias!r}")
+    build_args = raw.get("build_args", {})
+    label = f"invalid-release-build-args: image {index}.build_args"
+    if not isinstance(build_args, dict):
+        raise ValidationError(f"{label} must be an object")
+    for key, value in build_args.items():
+        if not isinstance(key, str) or not BUILD_ARG_RE.fullmatch(key):
+            raise ValidationError(f"{label} contains an invalid key name")
+        if key == "GIT_SHA":
+            raise ValidationError(f"{label}.{key} is reserved")
+        if not key.startswith("NEXT_PUBLIC_") and SENSITIVE_BUILD_ARG_RE.search(key):
+            raise ValidationError(f"{label}.{key} looks sensitive; only public build arguments are allowed")
+        if (
+            not isinstance(value, str)
+            or len(value) > 2048
+            or CONTROL_RE.search(value)
+            or any(unicodedata.category(ch) in {"Cc", "Zl", "Zp"} for ch in value)
+        ):
+            raise ValidationError(
+                f"{label}.{key} must be a string of at most 2048 characters without control or line separator characters"
+            )
     return {
         "image_name": image_name,
         "build_context": build_context,
         "dockerfile": dockerfile,
         "build_alias": build_alias,
+        "build_args": build_args,
     }
 
 
@@ -168,7 +202,9 @@ def _validate_probe(raw: object, index: int) -> tuple[str, str]:
     return url, status
 
 
-def normalize(images_raw: object, probes_raw: object) -> tuple[list[dict[str, str]], list[tuple[str, str]], list[tuple[str, str, str, str, list[str]]]]:
+def normalize(images_raw: object, probes_raw: object) -> tuple[
+    list[Image], list[tuple[str, str]], list[tuple[str, str, str, str, list[str], dict[str, str]]]
+]:
     if not isinstance(images_raw, list) or not images_raw:
         raise ValidationError("images_json must be a non-empty array")
     images = [_validate_image(item, i) for i, item in enumerate(images_raw)]
@@ -183,8 +219,8 @@ def normalize(images_raw: object, probes_raw: object) -> tuple[list[dict[str, st
         raise ValidationError("probes_json must contain at least one release probe")
     probes = [_validate_probe(item, i) for i, item in enumerate(probes_raw)]
 
-    # (alias, context, dockerfile, canonical image, all published names)
-    grouped: dict[str, list[dict[str, str]]] = {}
+    # (alias, context, dockerfile, canonical image, all published names, build args)
+    grouped: dict[str, list[Image]] = {}
     for item in images:
         grouped.setdefault(item["build_alias"], []).append(item)
     builds = []
@@ -192,7 +228,10 @@ def normalize(images_raw: object, probes_raw: object) -> tuple[list[dict[str, st
         source = (entries[0]["build_context"], entries[0]["dockerfile"])
         if any((entry["build_context"], entry["dockerfile"]) != source for entry in entries[1:]):
             raise ValidationError(f"build_alias {alias!r} points at different build_context/dockerfile values")
-        builds.append((alias, source[0], source[1], entries[0]["image_name"], [e["image_name"] for e in entries]))
+        build_args = entries[0]["build_args"]
+        if any(entry["build_args"] != build_args for entry in entries[1:]):
+            raise ValidationError(f"invalid-release-build-args: build_alias {alias!r} has different build_args")
+        builds.append((alias, *source, entries[0]["image_name"], [e["image_name"] for e in entries], build_args))
     return images, probes, builds
 
 
@@ -305,7 +344,7 @@ def _write_files_tar(path: Path, files: list[tuple[str, bytes]]) -> None:
 
 def _write_builds(path: Path, builds) -> None:
     lines = ["D3_RELEASE_BUILDS=1"]
-    for alias, context, dockerfile, canonical, names in builds:
+    for alias, context, dockerfile, canonical, names, _ in builds:
         lines.append(f"build\t{alias}\t{context}\t{dockerfile}\t{canonical}\t{','.join(names)}")
     _atomic_write(path, "\n".join(lines) + "\n")
 
@@ -326,12 +365,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--files-tar-out", type=Path)
     parser.add_argument("--manifest-out", required=True, type=Path)
     parser.add_argument("--builds-out", required=True, type=Path)
+    parser.add_argument("--build-args-dir", type=Path, help="Write public build arguments by canonical image name")
     args = parser.parse_args(argv)
     try:
         images_raw = json.loads(args.images_json)
         probes_raw = json.loads(args.probes_json)
         files_raw = json.loads(args.files_json)
         images, probes, builds = normalize(images_raw, probes_raw)
+        if args.build_args_dir is None and any(image["build_args"] for image in images):
+            raise ValidationError("invalid-release-build-args: --build-args-dir is required for non-empty build_args")
         files = _validate_files(files_raw, args.repo_root)
         if files:
             if args.files_tar_out is None:
@@ -339,6 +381,11 @@ def main(argv: list[str] | None = None) -> int:
             _write_files_tar(args.files_tar_out, files)
         _write_manifest(args.manifest_out, images, probes, files)
         _write_builds(args.builds_out, builds)
+        if args.build_args_dir is not None:
+            for _, _, _, canonical, _, build_args in builds:
+                if build_args:
+                    lines = "".join(f"{key}={value}\n" for key, value in sorted(build_args.items()))
+                    _atomic_write(args.build_args_dir / f"{canonical}.args", lines)
     except (json.JSONDecodeError, ValidationError, OSError, tarfile.TarError, ValueError) as exc:
         print(f"release input invalid: {exc}", file=sys.stderr)
         return 2

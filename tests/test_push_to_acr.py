@@ -1,10 +1,15 @@
 """Contract tests for the ACR image publisher's bounded retries."""
 
+import hashlib
 import os
 import shlex
 import subprocess
 import time
 from pathlib import Path
+
+import pytest
+
+from test_release_input import run_normalizer, valid_images
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -83,7 +88,11 @@ def _recorded_argv(tmp_path: Path) -> list[list[str]]:
     ]
 
 
-def test_existing_sha_is_pulled_without_build_or_acr_push(tmp_path):
+@pytest.mark.parametrize("args_file", [None, ""])
+def test_existing_sha_is_pulled_without_build_or_acr_push(tmp_path, monkeypatch, args_file):
+    monkeypatch.delenv("BUILD_ARGS_FILE", raising=False)
+    if args_file is not None:
+        monkeypatch.setenv("BUILD_ARGS_FILE", args_file)
     (tmp_path / "manifest-present").touch()
     docker = _write_fake_docker(
         tmp_path,
@@ -135,6 +144,38 @@ def test_missing_sha_builds_with_explicit_artifact_shape_then_pushes(tmp_path):
          "-f", f"{tmp_path}/Dockerfile", "-t", "registry.example/namespace/service:abc123", str(tmp_path)],
         ["push", "registry.example/namespace/service:abc123"],
     ]
+
+
+@pytest.mark.parametrize("local_registry", ["", "local.example:5001"])
+def test_normalized_build_args_reach_docker_as_literal_argv(tmp_path, local_registry):
+    args_dir = tmp_path / "build args"
+    images = valid_images()
+    images[0]["build_args"] = {"LABEL": r"  $foo a;b\tail=x  ", "EMPTY": ""}
+    normalized, _, _ = run_normalizer(tmp_path, images, build_args_dir=args_dir)
+    assert normalized.returncode == 0, normalized.stderr
+    args_file = args_dir / "frontend.args"
+    assert args_file.read_bytes() == b"EMPTY=\nLABEL=  $foo a;b\\tail=x  \n"
+
+    docker = _write_fake_docker(tmp_path, "exit 0\n")
+    env = _env(tmp_path, docker, LOCAL_REGISTRY=local_registry, PUSH_MAX_ATTEMPTS="1")
+    env.pop("BUILD_ARGS_FILE", None)
+    command = ["buildx", "build"] if local_registry else ["build"]
+    builds = []
+    for override in ({}, {"BUILD_ARGS_FILE": ""}, {"BUILD_ARGS_FILE": str(args_file)}):
+        (tmp_path / "docker-argv.log").write_text("")
+        result = subprocess.run(["bash", str(SCRIPT)], env=env | override, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        build, = [call for call in _recorded_argv(tmp_path) if call[:len(command)] == command]
+        builds.append(build)
+
+    unset, empty, configured = builds
+    assert empty == unset
+    assert unset.count("--build-arg") == 1
+    index = unset.index("GIT_SHA=abc123") + 1
+    assert configured == unset[:index] + [
+        "--build-arg", "EMPTY=", "--build-arg", r"LABEL=  $foo a;b\tail=x  ",
+        "--label", f"io.zlxlabs.build_args_sha256={hashlib.sha256(args_file.read_bytes()).hexdigest()}",
+    ] + unset[index:]
 
 
 def test_sha_probe_error_fails_without_build_or_pull(tmp_path):
