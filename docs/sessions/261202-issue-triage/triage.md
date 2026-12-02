@@ -11,8 +11,8 @@
 |---|---|---|---|---|
 | #114 | type:bug | 旧固定版本 `push_to_acr.sh` 未关 provenance 推 ACR 报 `oci.empty` | 本仓自 `14c65f15` 已关 provenance/sbom；全 org 仅 `Rss2Wechat` 用 `CI_TEMPLATES_COMMIT` 且已推进到 `14c65f1554f6` 并关闭 `Rss2Wechat#71` | **已带证据关闭** |
 | #115 | type:feature | [接入] fordeal 上 10 个业务仓统一迁移到 D3 | 7/10 已上线，余 3 仓（`ShoplazaAutoTranslate#40`、`web2eagle#126`、`FdImParser#98`）各自有仓内前置条件与用户确认需求 | **保持 open 跟踪**（不在本仓改码） |
-| #116 | type:feature | release lane 支持按镜像传构建参数（`web2eagle` 前端前置） | 需求明确；但 `NEXT_PUBLIC_*` 为前端公开编译常量，敏感构建密钥尚无真实消费者 | **一期排卡 CT-116（仅非敏感 `build_args`）；敏感密钥通道留「待用户决定」** |
-| #117 | type:feature | D3 首次部署自动以运行中容器为回滚基线 | 已核实 `pull_and_deploy.sh:577-585` 回滚在 `prev_good_digest` 非空时优先按 `$ACR_IMAGE@$prev_good_digest` 拉取；仅做单镜像 lane | **排卡 CT-117（严格 5 步证据链 + 端到端回滚测试）** |
+| #116 | type:feature | release lane 支持按镜像传构建参数（`web2eagle` 前端前置） | 需求明确；`NEXT_PUBLIC_*` 为前端公开编译常量，用户确认无私有构建密钥消费者、无需第二期 | **已合并 PR #126 → `11cc56f7a946` 并带证据关闭** |
+| #117 | type:feature | D3 首次部署自动以运行中容器为回滚基线 | 已核实 `pull_and_deploy.sh:577-585` 回滚在 `prev_good_digest` 非空时优先按 `$ACR_IMAGE@$prev_good_digest` 拉取；仅做单镜像 lane | **已合并 PR #123 → `6303161069e8` 并带证据关闭** |
 
 ## 二、全 org 影响面分析（合并前必读）
 
@@ -38,7 +38,7 @@
 
 | 卡 | 覆盖 | 文件边界 | 依赖 | 验收判据 | 状态 |
 |---|---|---|---|---|---|
-| CT-116 | #116（一期非敏感） | `scripts/normalize_release.py`、`scripts/push_to_acr.sh`、`scripts/push_alias_to_acr.sh`、`.github/workflows/build-deploy-release.yml`、`tests/test_release_input.py`、`tests/test_push_to_acr.py`、`tests/test_release_build_args_reuse.py`、`tests/test_release_workflow_contract.py` | 已合入 `CT-117` 后的最新 `main`（`63031610`） | 校验正反例 + 桩 docker 捕获真实 `--build-arg` argv + 同 SHA 不可变标签与旧脚本预检 + 全量 pytest 与 gate 全绿 | **PR #126（`372f3e74`）已 ready 全绿（`test:46854954361`、`gate:46855877494` attempt 2 SUCCESS），合入中** |
+| CT-116 | #116（一期非敏感） | `scripts/normalize_release.py`、`scripts/push_to_acr.sh`、`scripts/push_alias_to_acr.sh`、`.github/workflows/build-deploy-release.yml`、`tests/test_release_input.py`、`tests/test_push_to_acr.py`、`tests/test_release_build_args_reuse.py`、`tests/test_release_workflow_contract.py` | 已合入 `CT-117` 后的最新 `main`（`63031610`） | 校验正反例 + 桩 docker 捕获真实 `--build-arg` argv + 同 SHA 不可变标签与旧脚本预检 + 全量 pytest 与 gate 全绿 | **已合并 PR #126 → `11cc56f7a946`，主干 `ci` run `46869312103` SUCCESS，`#116` 已关闭** |
 | CT-117 | #117（单镜像 lane） | `scripts/seed_baseline.sh`、`scripts/pull_and_deploy.sh`、`.github/workflows/build-deploy.yml`、`tests/test_seed_baseline.py`、`tests/test_workflow_contract.py` | 无（已先于 CT-116 合并） | 首发探针失败自动回滚恢复原镜像 ID + oneoff 过滤 + 6 种负向边界测试 + 全量 pytest 绿 | **已合并 PR #123 → `6303161069e8`，`#117` 已关闭** |
 
 ## 五、打回明细
@@ -52,9 +52,9 @@
 | CT-116 | #125 | 4 | gate 主审 | 语义（兼容性） | `gate/primary` major `correctness.legacy-build-script-ignores-build-args`：有非空 `build_args` 时未预检 `push_to_acr.sh` 能力 | 改写新卡 `CT-116-r5`（`codex-pi-sol`）在构建循环前预检 `BUILD_ARGS_FILE` 与 `VERIFY_BUILD_ARGS_LABEL` |
 | CT-116 | #126 | 5 | gate 主审 | 语义（误报） | `gate/primary` 误报 `correctness.empty-build-args-label-reuse`（无参数时 `"" == ""` 放行已由单测与 Docker CLI 29.10.1 实测锁死） | 在 PR #126 正文补写契约与反证说明后重跑 `--failed`，run `46855877494` attempt 2 全绿 |
 
-## 六、待用户决定
+## 六、用户裁决结果（已关闭）
 
-1. **`#116` 敏感构建密钥通道**：`web2eagle` 前端所需的 `NEXT_PUBLIC_*` 属于公开编译常量，已由 `CT-116`（一期）覆盖。是否还存在需要私有构建密钥（如私有 npm/pip token，须走 BuildKit `--secret`）的真实消费者？若无，`CT-116` 合并后即可关闭 `#116`；若有，请指明目标仓与 Dockerfile 形态以便另开二期卡。
+1. **`#116` 敏感构建密钥通道**：用户已确认无其他需要私有构建密钥的消费者、无需第二期；PR #126 合并（merge SHA `11cc56f7a94607c0965d79d51717d9b2ea540933`，主干 `ci` run `46869312103` SUCCESS）后已带证据关闭 `#116`。
 
 ## 七、流程摩擦记录
 
@@ -65,4 +65,4 @@
 - **卡点与耗时**：
   - `CT-116` 共经历 5 轮迭代（耗时约 90 分钟），核心摩擦是 `ci-templates` 支持调用方独立固定 `ci_templates_ref` 导致跨版本协议组合复杂，以及 `ledger-collect.service` 处于 `singleton-stale` 导致 `Mechanism-Redesign-Ack` 无法查到刚发布的 `lane/consult/*` 事件，改由 `Mechanism-Distinct-Ack` 显式引用该事件分支后放行。
   - `ci-templates` 尚未接入 `gate-disposition.yml`，PR #126 遇到 `gate/primary` 误报时无法走标准误报处置通道，改为补写 PR 正文契约说明并重跑失败 job 后一次通过。
-  - 合并 PR #126 时遇到宿主 `ghx` 限流排队（`merge_gate_transport_unavailable`），需重试合并。
+  - 合并 PR #126 时遇到宿主 `ghx` 限流排队（`merge_gate_transport_unavailable`），串行重试后成功合并。
