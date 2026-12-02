@@ -617,6 +617,12 @@ do_deploy() {
   local compose_ps container_logs compose_ps_rc=0 container_logs_rc=0
   [ -f "$GOOD_TAG_FILE" ] && prev_good="$(cat "$GOOD_TAG_FILE")"
   [ -f "$GOOD_DIGEST_FILE" ] && prev_good_digest="$(cat "$GOOD_DIGEST_FILE")"
+  local seed_module="$(dirname -- "${BASH_SOURCE[0]}")/seed_baseline.sh"
+  if [[ -e "$GOOD_TAG_FILE" || -L "$GOOD_TAG_FILE" || -e "$GOOD_DIGEST_FILE" || -L "$GOOD_DIGEST_FILE" ]]; then
+    echo '::warning::running-container baseline not seeded: last-good state already exists' >&2
+  elif { [[ -r "$seed_module" ]] && . "$seed_module"; } || declare -F seed_baseline_from_running_container >/dev/null; then
+    seed_baseline_from_running_container
+  fi
 
   if [ "$prev_good" = "$GIT_SHA" ]; then
     log "this SHA already in last_good_tag; skip forward deploy; reconcile only"

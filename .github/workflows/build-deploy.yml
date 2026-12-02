@@ -329,14 +329,9 @@ jobs:
           # 这类局部唯一性拼接时),路径唯一性必须同时锚定"仓库"和"run"两个维度。
           repo_slug="$(printf '%s' "${GITHUB_REPOSITORY//\//-}" | tr -cd 'A-Za-z0-9_-')"
           [[ -n "$repo_slug" ]] || repo_slug="unknown-repo"
-          REMOTE_SCRIPT="/tmp/pull_and_deploy.${repo_slug}-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}-$$.sh"
-          if [ "${DEFERRED_DEPLOY:-}" = "true" ]; then
-            # Unique directory so pull_and_deploy.sh still finds sibling
-            # deferred_intent.sh, while concurrent runs cannot clobber either file.
-            REMOTE_DIR="/tmp/d3-deploy.${repo_slug}-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}-$$"
-            REMOTE_SCRIPT="${REMOTE_DIR}/pull_and_deploy.sh"
-            REMOTE_INTENT="${REMOTE_DIR}/deferred_intent.sh"
-          fi
+          REMOTE_DIR="/tmp/d3-deploy.${repo_slug}-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}-$$"
+          REMOTE_SCRIPT="${REMOTE_DIR}/pull_and_deploy.sh"
+          REMOTE_INTENT="${REMOTE_DIR}/deferred_intent.sh"
 
           rollback_safety="${ROLLBACK_SAFETY:-safe}"
           case "$rollback_safety" in
@@ -346,7 +341,8 @@ jobs:
             unsafe|conditional)
               # Only an explicitly safe registry value permits automatic rollback;
               # conditional has no workflow-level condition to prove it safe.
-              DEPLOY_SCRIPT="$RUNNER_TEMP/ci-templates/scripts/pull_and_deploy.rollback-safety.sh"
+              mkdir -p -- "$RUNNER_TEMP/d3-deploy"
+              DEPLOY_SCRIPT="$RUNNER_TEMP/d3-deploy/pull_and_deploy.sh"
               rollback_safety_guard='  if [ "${ROLLBACK_SAFETY:-safe}" != "safe" ]; then
               rollback_safety="${ROLLBACK_SAFETY:-safe}"
               log "rollback safety=${rollback_safety}; skipping automatic rollback"
@@ -433,15 +429,16 @@ jobs:
           deploy_once() {
             intent_status=""
             converge_status=""
+            ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "mkdir -m 0700 -p -- '${REMOTE_DIR}'" || return 255
+            scp $SSH_OPTS "$DEPLOY_SCRIPT" "$RUNNER_TEMP/ci-templates/scripts/seed_baseline.sh" \
+              "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/" || return 255
             if [ "${DEFERRED_DEPLOY:-}" = "true" ]; then
               ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" \
-                "mkdir -p -- '${REMOTE_DIR}' \"\$HOME/.d3-converge/bin\" \"\$HOME/.d3-converge/systemd\"" || return 255
+                'mkdir -p -- "$HOME/.d3-converge/bin" "$HOME/.d3-converge/systemd"' || return 255
               converge_tmp="$(ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" \
                 'mktemp "$HOME/.d3-converge/bin/.converge.XXXXXX"')" || return 255
               converge_tmp="${converge_tmp%%$'\n'*}"
               [ -n "$converge_tmp" ] || return 255
-              scp $SSH_OPTS "$DEPLOY_SCRIPT" \
-                "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_SCRIPT}" || return 255
               scp $SSH_OPTS "$RUNNER_TEMP/ci-templates/scripts/deferred_intent.sh" \
                 "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_INTENT}" || return 255
               scp $SSH_OPTS "$RUNNER_TEMP/ci-templates/scripts/converge/converge.sh" \
@@ -450,11 +447,14 @@ jobs:
                 "chmod 0700 -- '${converge_tmp}' && mv -f -- '${converge_tmp}' \"\$HOME/.d3-converge/bin/converge.sh\"" || return 255
               scp $SSH_OPTS "$RUNNER_TEMP"/ci-templates/scripts/converge/systemd/* \
                 "${SSH_USER}@${DEPLOY_HOST}:.d3-converge/systemd/" || return 255
+              # The intent persists its exact companion bytes for replay. Bundle
+              # the seed module there too, since the transport directory is removed.
               remote_output=""
               remote_rc=0
               remote_output="$(
                 printf '%s\n' "${FEISHU_CI_WEBHOOK:-}" | ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" \
-                "IFS= read -r D3_INTENT_WEBHOOK; export D3_INTENT_WEBHOOK; \
+                "cat -- '${REMOTE_DIR}/seed_baseline.sh' >> '${REMOTE_INTENT}' || exit 255; \
+                 IFS= read -r D3_INTENT_WEBHOOK; export D3_INTENT_WEBHOOK; \
                  IMAGE_NAME='${IMAGE_NAME}' ACR_IMAGE='${ACR_IMAGE}' \
                  LOCAL_IMAGE='${LOCAL_IMAGE}' \
                  GIT_SHA='${GIT_SHA}' DEPLOY_DIR='${DEPLOY_DIR}' \
@@ -485,8 +485,6 @@ jobs:
               capture_marker "$remote_output" '[deploy][evidence] converge: ' converge_status
               return "$remote_rc"
             fi
-            scp $SSH_OPTS "$DEPLOY_SCRIPT" \
-              "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_SCRIPT}" || return 255
             remote_output=""
             remote_rc=0
             remote_output="$(
@@ -504,7 +502,7 @@ jobs:
                BUSY_LOCK_FILE='${BUSY_LOCK_FILE}' \
                BUSY_LOCK_TIMEOUT='${BUSY_LOCK_TIMEOUT}' \
                ONESHOT_SERVICES='${ONESHOT_SERVICES}' \
-               bash '${REMOTE_SCRIPT}'; rc=\$?; rm -f '${REMOTE_SCRIPT}'; exit \$rc"
+               bash '${REMOTE_SCRIPT}'; rc=\$?; rm -rf -- '${REMOTE_DIR}'; exit \$rc"
             )" || remote_rc=$?
             printf '%s\n' "$remote_output"
             capture_deploy_result "$remote_output"
@@ -580,42 +578,10 @@ jobs:
             had_transport_failure=1
             if [ "$attempt" -ge "$max_attempts" ]; then
               echo "::error::SSH transport failed after ${max_attempts} attempts (rc=255)"
-              # P2-B (codex review round 5): best-effort cleanup. REMOTE_SCRIPT's
-              # path is fixed for this whole job (not per-attempt), so if every
-              # retry failed at the transport layer, the remote script never got
-              # a chance to run — its own cleanup trap never installed — and
-              # nothing else will ever remove this orphaned file once we give up
-              # retrying. A failure of this cleanup itself must not mask the
-              # real transport failure being reported above.
-              #
-              # P2-B-2 (codex review round 7): the release lane's equivalent
-              # cleanup was found to race the remote script's own rollback
-              # when it fired on ssh rc=255 (see build-deploy-release.yml's
-              # deploy_once()) and had to be removed from that branch. That
-              # race does not apply here, for two independent reasons:
-              # (1) REMOTE_SCRIPT here is only ever the deploy *script* file
-              # itself, never a state/manifest file that anything re-reads
-              # for a rollback decision -- pull_and_deploy.sh (this lane's
-              # remote script) has no HUP trap and no equivalent of the
-              # release lane's R4 image-set-comparison rollback guard, so
-              # there is nothing downstream that depends on this path still
-              # existing. (2) even setting that aside, on Linux, unlinking a
-              # file that a process already has open (which bash does once
-              # it starts executing `bash "$REMOTE_SCRIPT"`) is harmless to
-              # that process -- the inode and its data stay reachable through
-              # the already-open file descriptor until the process closes it
-              # or exits; only the directory entry goes away, so a
-              # still-running remote script is never disturbed by this rm -f.
-              # If a future change ever turns this path (or a sibling one)
-              # into something the remote script re-reads mid-run for a
-              # rollback/health decision, this safety argument no longer
-              # holds and this cleanup needs the same reconsideration the
-              # release lane's did.
-              if [ "${DEFERRED_DEPLOY:-}" = "true" ]; then
-                ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "rm -rf -- '${REMOTE_DIR}'" || true
-              else
-                ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "rm -f -- '${REMOTE_SCRIPT}'" || true
-              fi
+              # Best-effort cleanup after the final transport failure. It does
+              # not touch the persisted baseline. A process waiting for flock
+              # can lose the optional seed module, but not a recorded baseline.
+              ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "rm -rf -- '${REMOTE_DIR}'" || true
               exit 1
             fi
             echo "::warning::SSH transport hiccup (rc=255) attempt ${attempt}/${max_attempts}, retrying in 10s"

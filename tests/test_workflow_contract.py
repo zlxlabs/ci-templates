@@ -261,7 +261,7 @@ def test_unsafe_rollback_safety_is_wired_and_skips_remote_auto_rollback(tmp_path
         """#!/bin/bash
 for arg in "$@"; do
   case "$arg" in
-    "$RUNNER_TEMP"/ci-templates/scripts/*) cp "$arg" "$CAPTURED_SCRIPT" ;;
+    "$RUNNER_TEMP"/*/pull_and_deploy.sh|"$RUNNER_TEMP"/*/scripts/pull_and_deploy.sh) cp "$arg" "$CAPTURED_SCRIPT" ;;
   esac
 done
 exit 0
@@ -271,6 +271,7 @@ exit 0
     ssh = tmp_path / "ssh"
     ssh.write_text(
         """#!/bin/bash
+[[ ${!#} == mkdir* ]] && exit 0
 printf '%s\\n' "$@" > "$SSH_ARGS"
 printf '%s\\n' '[deploy][evidence] result-json: {"image_digest":"","probe":{"status":"failed","final_code":"500","attempts":1,"elapsed_s":0},"outcome":"rollback_skipped_unsafe"}'
 exit 4
@@ -517,7 +518,7 @@ def test_deploy_once_preserves_remote_rc_when_evidence_is_malformed(
     scp.chmod(0o755)
     ssh = tmp_path / "ssh"
     ssh.write_text(
-        f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(evidence)}\nexit {remote_rc}\n"
+        f"#!/bin/bash\n[[ ${{!#}} == mkdir* ]] && exit 0\nprintf '%s\\n' {shlex.quote(evidence)}\nexit {remote_rc}\n"
     )
     ssh.chmod(0o755)
     output = tmp_path / "github-output"
@@ -1038,11 +1039,9 @@ def test_remote_script_path_is_unique_per_run():
     assert "REMOTE_SCRIPT" in text, "expected a REMOTE_SCRIPT variable naming the unique remote path"
     assert '${REMOTE_SCRIPT}' in text or "$REMOTE_SCRIPT" in text
 
-    # used-then-deleted: the remote script must be cleaned up after execution.
-    assert "rm -f" in text
-    rm_idx = text.index("rm -f")
-    nearby = text[max(0, rm_idx - 200): rm_idx + 200]
-    assert "REMOTE_SCRIPT" in nearby, "rm -f must target the same REMOTE_SCRIPT path that was scp'd up"
+    # used-then-deleted: cleanup targets the directory of both uploaded scripts.
+    assert 'REMOTE_SCRIPT="${REMOTE_DIR}/pull_and_deploy.sh"' in text
+    assert "bash '${REMOTE_SCRIPT}'; rc=\\$?; rm -rf -- '${REMOTE_DIR}'" in text
 
     # regression guard: the old fixed path must be gone entirely.
     assert ":/tmp/pull_and_deploy.sh" not in text, "fixed remote path must not reappear — it's the bug this test guards against"
@@ -1056,11 +1055,11 @@ def test_remote_script_path_is_unique_per_run():
         "GITHUB_RUN_ID alone is not unique across repositories"
     )
     assert "repo_slug" in text
-    idx_remote_script_def = text.index('REMOTE_SCRIPT="')
-    remote_script_line_end = text.index("\n", idx_remote_script_def)
-    remote_script_line = text[idx_remote_script_def:remote_script_line_end]
-    assert "repo_slug" in remote_script_line, (
-        "repo_slug must appear directly in the REMOTE_SCRIPT path assembly"
+    idx_remote_dir_def = text.index('REMOTE_DIR="')
+    remote_dir_line_end = text.index("\n", idx_remote_dir_def)
+    remote_dir_line = text[idx_remote_dir_def:remote_dir_line_end]
+    assert "repo_slug" in remote_dir_line, (
+        "repo_slug must appear directly in the REMOTE_DIR path assembly"
     )
 
 
@@ -1248,20 +1247,11 @@ def test_local_image_passed_through_to_remote_script():
 
 
 def test_orphaned_remote_script_cleaned_up_when_retries_exhausted():
-    # P2-B (codex review round 5): REMOTE_SCRIPT's path is fixed for the whole
-    # job (constructed once before the retry loop, not per-attempt), so if
-    # scp/ssh keep failing at the transport layer (rc=255) across every
-    # retry, the remote script never gets a chance to run its own cleanup
-    # trap, and nothing else ever removes the orphaned /tmp file once retries
-    # are exhausted. A best-effort ssh rm -f cleanup must run right before the
-    # final give-up `exit 1` in the "attempt >= max_attempts" branch.
+    # If the transfer fails before bash runs, the temporary directory must
+    # still be cleaned up on the final attempt, without masking the SSH error.
     text = WORKFLOW.read_text()
-    assert "rm -f -- '${REMOTE_SCRIPT}'" in text, (
-        "must best-effort clean up the orphaned REMOTE_SCRIPT path on the host "
-        "when transport retries are exhausted"
-    )
     idx_giveup = text.index("SSH transport failed after ${max_attempts} attempts (rc=255)")
-    idx_cleanup = text.index("rm -f -- '${REMOTE_SCRIPT}'")
+    idx_cleanup = text.index("rm -rf -- '${REMOTE_DIR}'", idx_giveup)
     idx_exit1 = text.index("exit 1", idx_giveup)
     assert idx_giveup < idx_cleanup < idx_exit1, (
         "cleanup must happen inside the exhausted-retries branch, before its "
