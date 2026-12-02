@@ -698,7 +698,9 @@ esac
     }
     normalize = steps["Validate and normalize release declaration"]["run"]
     subprocess.run(["bash", "-c", normalize], env=env, cwd=tmp_path, check=True)
-    assert (tmp_path / "d3-release.builds").read_bytes() == b"build\tfrontend\t.\tDockerfile\tfrontend\tfrontend,worker\n"
+    assert (tmp_path / "d3-release.builds").read_bytes() == (
+        b"D3_RELEASE_BUILDS=1\nbuild\tfrontend\t.\tDockerfile\tfrontend\tfrontend,worker\n"
+    )
     assert not (tmp_path / "d3-release.build-args" / "frontend.args").exists()
 
     build = steps["Build and push each unique image artifact"]["run"]
