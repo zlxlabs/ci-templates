@@ -1,11 +1,14 @@
 """Round-trip the normalized build arguments through immutable SHA reuse."""
+import json
+import os
 import subprocess
 
 import pytest
+import yaml
 
 from test_push_alias import SCRIPT as ALIAS_SCRIPT, write_exec
 from test_push_to_acr import SCRIPT, _all_recorded_argv, _env, _recorded_argv, _write_fake_docker
-from test_release_input import run_normalizer, valid_images
+from test_release_input import SCRIPT as NORMALIZER, run_normalizer, valid_images
 
 
 @pytest.mark.parametrize("artifact", ["matching", "different", "unlabelled", "cleared", "legacy-empty"])
@@ -127,3 +130,67 @@ def test_alias_fails_before_remote_probe_if_source_id_cannot_be_read(tmp_path):
     result = subprocess.run(["bash", str(ALIAS_SCRIPT)], env=env, capture_output=True, text=True)
     assert result.returncode == 1
     assert _all_recorded_argv(tmp_path) == [["image", "inspect", "--format", "{{.Id}}", source]]
+
+
+@pytest.mark.parametrize("with_build_args", [False, True])
+def test_release_build_step_with_legacy_alias_script(tmp_path, with_build_args):
+    workflow = SCRIPT.parents[1] / ".github/workflows/build-deploy-release.yml"
+    steps = {
+        step["name"]: step["run"]
+        for step in yaml.safe_load(workflow.read_text())["jobs"]["release"]["steps"]
+        if "run" in step
+    }
+    scripts = tmp_path / "ci-templates" / "scripts"
+    scripts.mkdir(parents=True)
+    for script in (NORMALIZER, SCRIPT):
+        (scripts / script.name).symlink_to(script)
+    # The legacy script consumes a tag already created by the workflow.
+    (scripts / ALIAS_SCRIPT.name).write_text(r'''set -euo pipefail
+compgen -e > "$RUNNER_TEMP/alias-env-names"
+printf 'CALL alias-script %q %q\n' "$SOURCE_IMAGE" "$TARGET_IMAGE" >> "$RUNNER_TEMP/docker-argv.log"
+"$DOCKER_BIN" push "$TARGET_IMAGE"
+''')
+    docker = _write_fake_docker(tmp_path, '''case "$1" in
+  build|push|tag) exit 0 ;;
+  *) exit 99 ;;
+esac
+''')
+    frontend, backend = valid_images()
+    frontend["build_alias"] = "frontend"
+    images = [frontend, frontend | {"image_name": "worker"}]
+    if with_build_args:
+        # The build arguments are on a different, later artifact, not the alias group.
+        images.append(backend | {"build_args": {"FLAVOR": "public-value"}})
+    env = {
+        "PATH": f"{docker.parent}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"), "IMAGES_JSON": json.dumps(images),
+        "PROBES_JSON": '[{"url":"http://localhost/health"}]', "FILES_JSON": "[]",
+        "ACR_REGISTRY": "registry.example", "ACR_NAMESPACE": "namespace", "GIT_SHA": "abc123",
+        "DOCKER_BIN": "docker", "PUSH_MAX_ATTEMPTS": "1",
+    }
+    subprocess.run(["bash", "-c", steps["Validate and normalize release declaration"]],
+                   env=env, cwd=tmp_path, check=True)
+    expected_builds = b"D3_RELEASE_BUILDS=1\nbuild\tfrontend\t.\tDockerfile\tfrontend\tfrontend,worker\n"
+    args_dir = tmp_path / "d3-release.build-args"
+    assert sorted(path.name for path in args_dir.glob("*.args")) == (["backend.args"] if with_build_args else [])
+    if with_build_args:
+        expected_builds += b"build\tbackend\tservices/api\tDockerfile\tbackend\tbackend\n"
+        assert (args_dir / "backend.args").read_bytes() == b"FLAVOR=public-value\n"
+    assert (tmp_path / "d3-release.builds").read_bytes() == expected_builds
+
+    result = subprocess.run(["bash", "-c", steps["Build and push each unique image artifact"]],
+                            env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert not args_dir.exists()
+    if with_build_args:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "old-alias-script-with-build-args" in result.stderr
+        assert not (tmp_path / "docker-argv.log").exists()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "VERIFY_IMMUTABLE_TARGET" not in (tmp_path / "alias-env-names").read_text().splitlines()
+        source = "registry.example/namespace/frontend:abc123"
+        target = "registry.example/namespace/worker:abc123"
+        assert _recorded_argv(tmp_path)[1:] == [
+            ["push", source], ["tag", source, target], ["alias-script", source, target], ["push", target],
+        ]

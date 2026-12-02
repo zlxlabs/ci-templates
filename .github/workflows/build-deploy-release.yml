@@ -193,10 +193,28 @@ jobs:
           DOCKER_BIN: docker
         run: |
           set -euo pipefail
-          trap 'rm -rf -- "$RUNNER_TEMP/d3-release.build-args"' EXIT
+          build_args_dir="$RUNNER_TEMP/d3-release.build-args"
+          trap 'rm -rf -- "$build_args_dir"' EXIT
+          builds_file="$RUNNER_TEMP/d3-release.builds"
+          alias_script="$RUNNER_TEMP/ci-templates/scripts/push_alias_to_acr.sh"
+          verify_alias=0
+          has_aliases="$(awk -F '\t' '$1 == "build" && $6 ~ /,/ { print 1; exit }' "$builds_file")"
+          if [[ "$has_aliases" == 1 ]]; then
+            if grep -q 'VERIFY_IMMUTABLE_TARGET' "$alias_script"; then
+              verify_alias=1
+            else
+              [[ $? == 1 ]] || exit 1
+              # Refuse the legacy alias protocol before publishing any image in the release.
+              for args_file in "$build_args_dir"/*.args; do
+                [[ -f "$args_file" ]] || continue
+                echo '::error::old-alias-script-with-build-args: select a ci_templates_ref with immutable alias verification' >&2
+                exit 1
+              done
+            fi
+          fi
           while IFS=$'\t' read -r kind build_alias build_context dockerfile canonical publish_names; do
             [[ "$kind" == "build" ]] || continue
-            build_args_file="$RUNNER_TEMP/d3-release.build-args/${canonical}.args"
+            build_args_file="$build_args_dir/${canonical}.args"
             [[ -f "$build_args_file" ]] || build_args_file=""
             IMAGE_NAME="$canonical" BUILD_CONTEXT="$build_context" DOCKERFILE="$dockerfile" \
               BUILD_ARGS_FILE="$build_args_file" VERIFY_BUILD_ARGS_LABEL=1 \
@@ -206,10 +224,16 @@ jobs:
               [[ -n "$image_name" ]] || continue
               source="${ACR_REGISTRY}/${ACR_NAMESPACE}/${canonical}:${GIT_SHA}"
               target="${ACR_REGISTRY}/${ACR_NAMESPACE}/${image_name}:${GIT_SHA}"
-              SOURCE_IMAGE="$source" TARGET_IMAGE="$target" VERIFY_IMMUTABLE_TARGET=1 \
-                DOCKER_BIN=docker bash "$RUNNER_TEMP/ci-templates/scripts/push_alias_to_acr.sh"
+              if [[ "$verify_alias" == 1 ]]; then
+                SOURCE_IMAGE="$source" TARGET_IMAGE="$target" VERIFY_IMMUTABLE_TARGET=1 \
+                  DOCKER_BIN=docker bash "$alias_script"
+              else
+                docker tag "$source" "$target"
+                SOURCE_IMAGE="$source" TARGET_IMAGE="$target" \
+                  DOCKER_BIN=docker bash "$alias_script"
+              fi
             done
-          done < "$RUNNER_TEMP/d3-release.builds"
+          done < "$builds_file"
 
       # self runner 在 ci 宿主机容器经 NAT 已可达 tailnet；只有 hosted 应急 runner 需要临时入网。
       - name: Connect to Tailscale
