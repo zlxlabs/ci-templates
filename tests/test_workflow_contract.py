@@ -1221,11 +1221,117 @@ def test_local_registry_input_declared_with_safe_default():
 def test_local_registry_env_wired_to_push_and_deploy_steps():
     text = WORKFLOW.read_text()
     # 必须显式路由到两个 step 的 env:(push 步骤 + deploy 步骤),不能只接一处；
-    # 同一模式 "LOCAL_REGISTRY: ${{ inputs.local_registry }}" 出现两次即证明两处都接了。
-    assert text.count("LOCAL_REGISTRY: ${{ inputs.local_registry }}") == 2, (
+    # 同一模式出现两次即证明两处都接了。
+    assert text.count(
+        "LOCAL_REGISTRY: ${{ steps.resolve_registry.outputs.local_registry }}"
+    ) == 2, (
         "local_registry must be routed through env: to both the push step and "
-        "the deploy step"
+        "the deploy step, both reading the resolve_registry step output"
     )
+
+
+# --- local registry resolution (runner=self 默认继承 vars.LOCAL_REGISTRY) --------
+# gate-hub#2837:self 模式默认继承组织/仓库级 Variable LOCAL_REGISTRY,全组织零配置
+# 启用内网 registry。解析逻辑写在 workflow 的 resolve_registry step 里,这里把该
+# step 的 run 脚本原样抽出来用 bash 真跑,断言它写进 GITHUB_OUTPUT 的值——静态
+# 断言挡不住分支写错(空串 falsy 陷阱正是本卡的坑)。
+
+def _resolve_registry_step():
+    raw, _ = _load()
+    return _step_by_id(raw, "resolve_registry")
+
+
+def _run_resolve_registry(step, input_local_registry, input_runner, var_local_registry, tmp_path):
+    output_path = tmp_path / "resolve_registry_output"
+    env = {
+        "INPUT_LOCAL_REGISTRY": input_local_registry,
+        "INPUT_RUNNER": input_runner,
+        "VAR_LOCAL_REGISTRY": var_local_registry,
+        "GITHUB_OUTPUT": str(output_path),
+    }
+    completed = subprocess.run(
+        ["bash", "-c", step["run"]],
+        text=True,
+        capture_output=True,
+        env=os.environ | env,
+        check=False,
+    )
+    parsed = (
+        _parse_github_output(output_path.read_text()) if output_path.exists() else {}
+    )
+    return completed, parsed
+
+
+def test_resolve_registry_step_declared_with_env_inputs():
+    step = _resolve_registry_step()
+    env = step["env"]
+    assert env["INPUT_LOCAL_REGISTRY"] == "${{ inputs.local_registry }}"
+    assert env["INPUT_RUNNER"] == "${{ inputs.runner }}"
+    assert env["VAR_LOCAL_REGISTRY"] == "${{ vars.LOCAL_REGISTRY }}"
+
+
+@pytest.mark.parametrize("disabled", ["off", "none"])
+def test_resolve_registry_explicit_off_or_none_disables(disabled, tmp_path):
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(
+        step, disabled, "self", "registry.example:5001", tmp_path
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parsed.get("local_registry") == "", (
+        "an explicit off/none input must disable the local registry even when "
+        "the org Variable is set"
+    )
+
+
+def test_resolve_registry_explicit_input_wins_over_variable(tmp_path):
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(
+        step, "explicit.example:5001", "self", "var.example:5001", tmp_path
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parsed.get("local_registry") == "explicit.example:5001"
+
+
+def test_resolve_registry_self_inherits_org_variable(tmp_path):
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(
+        step, "", "self", "var.example:5001", tmp_path
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parsed.get("local_registry") == "var.example:5001", (
+        "runner=self with no explicit input must inherit vars.LOCAL_REGISTRY"
+    )
+
+
+def test_resolve_registry_self_without_variable_stays_empty(tmp_path):
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(step, "", "self", "", tmp_path)
+    assert completed.returncode == 0, completed.stderr
+    assert parsed.get("local_registry") == ""
+
+
+def test_resolve_registry_hosted_ignores_variable(tmp_path):
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(
+        step, "", "hosted", "var.example:5001", tmp_path
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parsed.get("local_registry") == "", (
+        "runner=hosted must keep the local registry disabled even when the "
+        "org Variable is set"
+    )
+
+
+@pytest.mark.parametrize("bad", ["registry.example:5001\nevil=1", "registry.example:5001\rinjected=1"])
+def test_resolve_registry_rejects_newline_values(bad, tmp_path):
+    # GITHUB_OUTPUT 是行分隔的 key=value:值里带换行会被当成新的一条输出,
+    # 等于让一个变量伪造 step output。必须 fail loud 且不写出任何输出。
+    step = _resolve_registry_step()
+    completed, parsed = _run_resolve_registry(step, "", "self", bad, tmp_path)
+    assert completed.returncode != 0, "a newline in the resolved value must fail loud"
+    assert "::error::" in completed.stdout + completed.stderr
+    assert "local_registry" not in parsed
+    assert "evil" not in parsed and "injected" not in parsed
 
 
 def test_local_image_is_composed_from_parts_and_conditioned_on_local_registry():
