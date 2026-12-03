@@ -236,7 +236,7 @@ on:
 > `host` 自 D3 激活起是 **Tailscale 可达地址**（IP/MagicDNS），不再是 `~/.ssh/config` 别名 ——
 > GitHub runner 上没有用户的 ssh config，临时入 tailnet 后只能按 IP 连。别名 `host-1` 仍用于 registry 与人读。
 
-## 本地网络 registry 拉取（可选）
+## 本地网络 registry 拉取（self 模式默认开启）
 
 D3 部署链路现状是「VM201 构建 → push 公网阿里云 ACR → 目标机从公网 ACR 拉取」，
 2026-07-27/28 两天 4 次部署失败均由「目标机→ACR」这条公网链路超时导致（实测约
@@ -244,13 +244,21 @@ D3 部署链路现状是「VM201 构建 → push 公网阿里云 ACR → 目标�
 （同网段拉取实测 0.458 秒），本仓支持把它接为部署的主拉取源，ACR 降级为异地存档
 + 拉取回退。
 
-opt-in 用法，在 caller 的 `with:` 块加一个 input（不加则行为与现状逐字节一致——
-纯 ACR 构建/推送/拉取，不受本特性影响）：
+**默认语义（2026-12-03 起）**：`runner=self`（默认）的调用方**不再需要逐仓配置**——
+`local_registry` input 留空时自动继承组织/仓库级 Variable `LOCAL_REGISTRY`，
+全组织零配置启用本地 registry。`runner=hosted` 保持关闭（GitHub-hosted runner
+够不到内网 registry）。变量值由组织管理员统一配置，本仓源码不写任何具体内网域名。
+
+优先级（高 → 低）：
+1. `local_registry` 显式传值（如 `local_registry: <local-registry-host>:5001`）→ 用它；
+2. 显式传 `off` 或 `none` → 本次调用显式关闭（逃生口）；
+3. 以上都没有且 `runner=self` → 继承 Variable `LOCAL_REGISTRY`（为空则等同关闭）；
+4. `runner=hosted` → 关闭。
 
 ```yaml
     with:
       # ...其余 input 照常...
-      local_registry: <local-registry-host>:5001
+      local_registry: <local-registry-host>:5001   # 可省略：self 模式继承组织级 Variable
 ```
 
 开启后：
@@ -263,8 +271,8 @@ opt-in 用法，在 caller 的 `with:` 块加一个 input（不加则行为与�
   退避、累计 150 秒)。本地拉到的字节会 retag 成规范 `ACR_IMAGE:tag` 名字——
   `last_good_tag` / 回滚逻辑只认这个名字,不关心字节来自哪个 registry。release lane 的
   ACR 拉取也已对齐到同一 `PULL_RETRIES` 默认 6 次、线性退避、累计 150 秒预算。
-- 其它部署目标机尚未验证 tailnet 可达性 / 域名解析,**逐仓手动 opt-in**,不要
-  批量打开。
+- 目标机若够不到那个内网 registry（tailnet 不通 / 域名解析不了），用
+  `local_registry: off` 显式关掉这一条调用，或把 Variable 清空。
 
 ## 部署门禁（可选）
 
@@ -608,7 +616,7 @@ python -m pytest -q
 - `test_pull_and_deploy.py` —— flock 并发串行化、不可变 SHA tag、探针失败自动回滚、前向 pull/compose 失败且有 last_good 时同样回滚、回滚后探针、`rc=4` 分流、回滚不提升坏 tag、本地 registry 快速路径 + 不可达时回退 ACR（docker/curl mock，无需真实守护进程）。
 - `test_release_deploy.py` —— release lane 多镜像发布与整组回滚、回滚后探针、`rc=4` 分流（docker/curl mock，无需真实守护进程）。
 - `test_push_to_acr.py` —— ACR SHA tag 只写一次、显式构建参数、存在性探测三态、工具链指纹、本地 registry 双推与 ACR 推送致命语义。
-- `test_workflow_contract.py` —— workflow 只声明 6 个 secret、无 `inherit`、per-host concurrency、`local_registry` input 安全默认值。
+- `test_workflow_contract.py` —— workflow 只声明 6 个 secret、无 `inherit`、per-host concurrency、`local_registry` input 默认值与解析分支（self 继承组织级 Variable / off·none 禁用 / 换行拒绝）。
 - `test_caller_examples.py` —— `examples/*.yml` 与真实接口对齐:6 secret、`ssh_user`、host 是 Tailscale IP、单镜像 caller 钉 `@v2` 且脚本 ref 同为 v2、canary 钉 `@main`。
 
 ## 端到端 / canary（需真实凭证与主机，未在本机执行）
