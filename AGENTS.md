@@ -21,11 +21,9 @@ verify-remote: ci.yml
 
 verify-remote-main: ci.yml
 
-本仓按 **`internal`** 档评审。词汇与 CI gate 的 `GATE_TIER` 一致。本仓 PR 走
-`.github/workflows/gate.yml` 调用 [`zlxlabs/gate`](https://github.com/zlxlabs/gate)
-的 gate v2（模型主审 + `scripts/gate-quality`）；`ci.yml` 仍跑 pytest，并作为
-`verify-remote` / `verify-remote-main`。这条声明既是 agent 评审红线，也是
-`gate.yml` 的 `tier: internal` 输入。
+risk-tier: internal
+
+本仓按 **`internal`** 档评审。词汇与 CI gate 的 `GATE_TIER` 一致，与 `gate.yml` 的 `tier` 保持一致，由 `tests/test_gate_workflow_contract.py` 锁定。
 
 ### 为什么不是 `saas`
 
@@ -37,7 +35,7 @@ verify-remote-main: ci.yml
 ### 为什么不是 `personal`
 
 本仓是**多仓共享的部署基础设施**，消费者包含他人在用的服务（例如 fordeal 团队的
-`one-translate-tts`、`web_transcibe_translate`）。一个部署缺陷可以把错版本推到别人正在用的
+`one_translate_tts`、`web_transcibe_translate`）。一个部署缺陷可以把错版本推到别人正在用的
 服务上、或让回滚静默失效，属于「损坏他人数据」，高于自用工具档。
 
 ## 本仓 P1 红线的具体形态
@@ -62,6 +60,4 @@ workflow 本就不支持 enum，且拼错会导致**显式**部署失败而非�
   `build-deploy-release.yml` / `scripts/*.sh` 前必须读。
 - `build-deploy.yml` 与 `build-deploy-release.yml` 是**刻意分叉**的两个模板，不是副本。
   给其中一个打的补丁禁止直接搬到另一个：release lane 有多镜像顺序构建、原子发布、飞书
-  通知卡片和约 170 行内联 SSH 部署脚本（不调 `scripts/pull_and_deploy.sh`）。
-- 契约类改动（secrets 数量、`runs-on`、探针语义、tag 不可变性）都有对应的 `tests/test_*_contract.py`
-  锁死。改契约必须同步改测试，不许绕过。
+  通知卡片和内联 SSH 部署脚本（不调 `scripts/pull_and_deploy.sh`）。
