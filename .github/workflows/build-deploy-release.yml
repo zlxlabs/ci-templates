@@ -79,9 +79,12 @@ on:
         default: ""
         type: string
       ci_templates_ref:
+        # #113 F4: 与 build-deploy.yml 的 #82 同一规则。caller 用 @v2 引用本
+        # workflow 却漏传本参数时，默认值曾是 v1，checkout 出的旧脚本不认识
+        # --files-json，在登录和推送之前就以参数错误退出。
         description: "Ref of ci-templates to fetch the release scripts from"
         required: false
-        default: "v1"
+        default: "v2"
         type: string
     # Deliberately the same six explicit secrets as build-deploy.yml.
     secrets:

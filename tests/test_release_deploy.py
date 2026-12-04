@@ -40,11 +40,11 @@ def _reconcile_mock_bash(*, services=("frontend", "backend"), image_map: dict[st
         else:
             ps_parts.append(f"{svc}\\t{img}:%s\\n")
             ps_args.append('"$D3_RELEASE_TAG"')
-    ps_fmt = "".join(ps_parts)
-    args_str = f" {' '.join(ps_args)}" if ps_args else ""
+    ps_fmt = "".join(ps_parts); args_str = f" {' '.join(ps_args)}" if ps_args else ""; json_fmt, json_args_str = _rendered_model_fixture(ordered, image_map)
     return f'''if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
   printf '{service_lines}\\n'; exit 0
 fi
+if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then printf '{{"services":{json_fmt}}}'{json_args_str}; exit 0; fi
 if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
   printf '{ps_fmt}'{args_str}; exit 0
 fi
@@ -1903,7 +1903,7 @@ def _mock_multiline_depends_on_docker(path: Path, log: Path, *, mismatch_svc: st
 echo "$@" >> "{log}"
 if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
   printf 'backend\\nfrontend\\nnginx\\nmigrate\\n'; exit 0
-fi
+fi; if [[ " $* " == *" config --format json"* ]]; then cat "$MULTILINE_CONFIG_FIXTURE"; exit 0; fi
 if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
   printf 'backend\\ttranscribe-backend:%s\\nfrontend\\ttranscribe-frontend:%s\\nnginx\\tnginx:alpine\\nmigrate\\ttranscribe-backend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
   exit 0
@@ -1967,7 +1967,7 @@ def test_reconcile_multiline_depends_on_images_maps_accurately_and_verifies_runn
     )
     env["RELEASE_MANIFEST"] = str(manifest_path)
     env["ONESHOT_SERVICES"] = "migrate"
-    _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log)
+    _install_multiline_config_fixture(tmp_path, env); _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log)
 
     result = run(env)
     out = result.stdout + result.stderr
@@ -1991,7 +1991,7 @@ def test_reconcile_multiline_depends_on_images_mismatch_reports_correct_service(
     )
     env["RELEASE_MANIFEST"] = str(manifest_path)
     env["ONESHOT_SERVICES"] = "migrate"
-    _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log, mismatch_svc="frontend")
+    _install_multiline_config_fixture(tmp_path, env); _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log, mismatch_svc="frontend")
 
     result = run(env)
     out = result.stdout + result.stderr

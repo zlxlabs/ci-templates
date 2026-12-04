@@ -295,6 +295,7 @@ reconcile_docker() {
 
 compose_list_services() {
   local tag="$1" compose_args=(compose) config_rc=0 services=""
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then
     compose_args+=(--env-file "$DEPLOY_DIR/.env")
   fi
@@ -387,6 +388,7 @@ reconcile_release_images() {
     return 1
   fi
 
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then
     compose_args+=(--env-file "$DEPLOY_DIR/.env")
   fi
@@ -395,7 +397,7 @@ reconcile_release_images() {
   fi
 
   # ci-templates#25: mapping comes from compose ps -a; config --images is multi-line under depends_on.
-  local service_ps_output="" ps_rc=0
+  local service_ps_output ps_rc=0
   service_ps_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$D3_RELEASE_TAG" reconcile_docker "${compose_args[@]}" ps -a --format '{{.Service}}\t{{.Image}}')" || ps_rc=$?
   (( ps_rc == 124 )) && return 1
   if (( ps_rc != 0 )); then
@@ -417,13 +419,11 @@ reconcile_release_images() {
     fi
   done
 
-  local evidence_pairs=()
-  for svc in "${non_oneshot_services[@]}"; do
-    evidence_pairs+=("${svc}=${service_images_map[$svc]}")
-  done
-  local evidence_str
-  evidence_str="$(IFS=','; echo "${evidence_pairs[*]}")"
-  echo "[release][evidence] service_images: ${evidence_str}"
+  local rendered_config config_model_rc=0
+  rendered_config="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$D3_RELEASE_TAG" reconcile_docker "${compose_args[@]}" config --format json)" || config_model_rc=$?
+  (( config_model_rc == 124 )) && return 1
+  (( config_model_rc == 0 )) || { echo "::error::release image reconcile could not render the compose model" >&2; return 1; }
+  reconcile_stale_service_images "$rendered_config" "" "${non_oneshot_services[@]}" || return 1
 
   compose_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$D3_RELEASE_TAG" reconcile_docker "${compose_args[@]}" ps -q --status running "${non_oneshot_services[@]}")" || compose_rc=$?
   (( compose_rc == 124 )) && return 1

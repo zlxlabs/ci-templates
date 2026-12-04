@@ -449,9 +449,7 @@ def test_missing_deploy_outcome_is_internal_error_and_skips_receipt(tmp_path):
         _mock_docker_forward_failure(Path(env["DOCKER_LOG"]), "pull"),
     )
     script = tmp_path / "pull_and_deploy.sh"
-    script_text = SCRIPT.read_text().replace(
-        '    DEPLOY_OUTCOME="deploy_failed"\n', '    DEPLOY_OUTCOME=""\n', 1
-    )
+    script_text = SCRIPT.read_text().replace('    DEPLOY_OUTCOME="deploy_failed"\n    event exit\n    return "$deploy_rc"\n', '    DEPLOY_OUTCOME=""\n    event exit\n    return "$deploy_rc"\n', 1)
     _write_exec(script, script_text)
 
     result = subprocess.run(
@@ -480,7 +478,7 @@ def test_missing_success_deploy_outcome_skips_reconcile_and_receipt(tmp_path):
     script_text = SCRIPT.read_text().replace(
         '    DEPLOY_OUTCOME="deployed"\n', '    DEPLOY_OUTCOME=""\n', 1
     )
-    _write_exec(script, script_text)
+    _write_exec(script, script_text); (tmp_path / "seed_baseline.sh").symlink_to(SCRIPT.with_name("seed_baseline.sh"))
 
     result = subprocess.run(
         ["bash", str(script)], env=env, capture_output=True, text=True, check=False

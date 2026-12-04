@@ -37,6 +37,85 @@ is_compose_file_path() {
   esac
 }
 
+# The compose file whose bytes this release verified. Compose's own search would
+# otherwise read a same-named file already sitting in the deploy root, so every
+# compose invocation must name this path explicitly (ci-templates#113 F2).
+managed_compose_file() {
+  local relpath
+  for relpath in "${FILE_PATHS[@]}"; do
+    if is_compose_file_path "$relpath"; then
+      printf '%s\n' "$relpath"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Name the managed compose file, then re-add a host override. An explicit -f
+# disables Compose's automatic override merge, so the override must be named too.
+compose_with_managed_file() {
+  local -n _compose_args="$1"
+  local relpath override
+  relpath="$(managed_compose_file)" || return 0
+  _compose_args+=(-f "$relpath")
+  for override in docker-compose.override.yml docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+    if [[ -f "$DEPLOY_DIR/$override" ]]; then
+      _compose_args+=(-f "$override")
+      return 0
+    fi
+  done
+}
+
+# Rendered image of one service from `docker compose config --format json`.
+# The comparison is the whole rendered string, so a service still running a
+# renamed repository is stale even when its image name matches nothing declared
+# (ci-templates#113 gate: correctness.stale-image-repository).
+rendered_service_image() {
+  local config_json="$1" service="$2"
+  RENDERED_SERVICE="$service" python3 -c '
+import json, os, sys
+payload = json.load(sys.stdin)
+image = payload["services"][os.environ["RENDERED_SERVICE"]]["image"]
+if not isinstance(image, str) or not image:
+    sys.exit(1)
+sys.stdout.write(image)
+' <<< "$config_json"
+}
+
+# Fail when any long-running service's live Image differs from the image
+# Compose renders for this release. Third-party images pass when both sides
+# name the same reference. One-shot services are absent from the argument list.
+reconcile_stale_service_images() {
+  local config_json="$1"
+  shift 2
+  local stale=() svc rendered evidence_pairs=() evidence_str
+  for svc in "$@"; do
+    evidence_pairs+=("${svc}=${service_images_map[$svc]}")
+  done
+  evidence_str="$(IFS=','; echo "${evidence_pairs[*]}")"
+  echo "[release][evidence] service_images: ${evidence_str}"
+  for svc in "$@"; do
+    [[ -n "${service_images_map[$svc]:-}" ]] || {
+      echo "::error::release image reconcile service ${svc} has no image defined in compose config" >&2
+      return 1
+    }
+    rendered="$(rendered_service_image "$config_json" "$svc")" || {
+      echo "::error::release image reconcile could not render the declared image for ${svc}" >&2
+      return 1
+    }
+    if [[ "$rendered" != "${service_images_map[$svc]}" ]]; then
+      stale+=("${svc} declared=${rendered} actual=${service_images_map[$svc]}")
+    fi
+  done
+  if [[ "${#stale[@]}" -gt 0 ]]; then
+    local stale_str
+    stale_str="$(IFS=', '; echo "${stale[*]}")"
+    echo "::error::release image reconcile long-running service image is not ${D3_RELEASE_TAG}: ${stale_str}; last_good_release has already been promoted to this SHA; this step does not trigger automatic rollback — manual host verification required" >&2
+    return 1
+  fi
+  return 0
+}
+
 sha256_file() {
   local output
   output="$(sha256sum < "$1")" || return 1
@@ -167,6 +246,7 @@ find_bound_services() {
   FORCE_RECREATE_SERVICES=()
   [[ "${#REPLACED_FILE_PATHS[@]}" -gt 0 ]] || return 0
   local compose_args=(compose)
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
   running="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" ps -q)" || {
@@ -221,6 +301,7 @@ compose_release() {
   printf 'D3_RELEASE_TAG=%s\n' "$tag" > "$env_tmp" || return 1
   mv -f -- "$env_tmp" "$ENV_FILE" || return 1
   local compose_args=(compose)
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   compose_args+=(--env-file "$ENV_FILE")
   local rendered_images config_rc=0 image_ref found_any line
@@ -276,6 +357,7 @@ compose_release() {
     done
     if [[ "${#selected_services[@]}" -gt 0 ]]; then
       local force_args=(compose)
+      compose_with_managed_file force_args
       if [[ -f "$DEPLOY_DIR/.env" ]]; then force_args+=(--env-file "$DEPLOY_DIR/.env"); fi
       force_args+=(--env-file "$ENV_FILE" up -d --no-deps --force-recreate "${selected_services[@]}")
       compose_rc=0

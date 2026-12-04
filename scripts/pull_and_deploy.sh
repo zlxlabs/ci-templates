@@ -120,6 +120,43 @@ record_last_good_identity() {
   fi
 }
 
+# Tag and digest commit together (#113 F3). A failed redirect may already have
+# truncated the digest, so both anchors are copied back; a failed copy is not swallowed.
+_last_good_copy() {
+  [ ! -f "$1" ] || cp -- "$1" "$2"
+}
+
+_last_good_restore() {
+  local restore_rc=0 src
+  for src in last_good_tag last_good_digest; do
+    [ -f "$1/$src" ] || continue
+    ( set +e; rm -rf -- "$2/$src" && cp -- "$1/$src" "$2/$src" ) || restore_rc=1
+  done
+  [ "$restore_rc" -eq 0 ] || echo "::error::LAST-GOOD-RESTORE-FAILED: tag and digest were not restored together" >&2
+  return "$restore_rc"
+}
+
+promote_last_good() {
+  local tag="$1" ref="$2" digest="" backup=""
+  digest="$(image_digest_for_ref "$ref")"
+  backup="$(mktemp -d "${STATE_DIR}/.last-good-prev.XXXXXX")" || return 1
+  _last_good_copy "$GOOD_TAG_FILE" "$backup/last_good_tag" || { rm -rf -- "$backup"; return 1; }
+  _last_good_copy "$GOOD_DIGEST_FILE" "$backup/last_good_digest" || { rm -rf -- "$backup"; return 1; }
+  if ! { printf '%s\n' "$tag" > "$GOOD_TAG_FILE" && printf '%s\n' "$digest" > "$GOOD_DIGEST_FILE"; }; then
+    _last_good_restore "$backup" "$STATE_DIR" || { rm -rf -- "$backup"; return 1; }
+    rm -rf -- "$backup"
+    return 1
+  fi
+  rm -rf -- "$backup"
+  IMAGE_DIGEST="$digest"
+  IMAGE_ID="$(image_id_for_ref "$ref")"
+  if [ -z "$digest" ]; then
+    log "last good digest unavailable for ${ref}; recorded an empty digest and will fall back to tag on rollback"
+    return 0
+  fi
+  log "recorded last good digest ${digest}"
+}
+
 json_quote() {
   local value="$1"
   value=${value//\\/\\\\}
@@ -613,13 +650,12 @@ do_deploy() {
   event enter
   mkdir -p "$STATE_DIR"
 
-  local prev_good="" prev_good_digest="" deploy_rc=0
-  local compose_ps container_logs compose_ps_rc=0 container_logs_rc=0
+  local prev_good="" prev_good_digest="" deploy_rc=0 compose_ps container_logs compose_ps_rc=0 container_logs_rc=0
   [ -f "$GOOD_TAG_FILE" ] && prev_good="$(cat "$GOOD_TAG_FILE")"
   [ -f "$GOOD_DIGEST_FILE" ] && prev_good_digest="$(cat "$GOOD_DIGEST_FILE")"
   local seed_module="$(dirname -- "${BASH_SOURCE[0]}")/seed_baseline.sh"
   if [[ -e "$GOOD_TAG_FILE" || -L "$GOOD_TAG_FILE" || -e "$GOOD_DIGEST_FILE" || -L "$GOOD_DIGEST_FILE" ]]; then
-    echo '::warning::running-container baseline not seeded: last-good state already exists' >&2
+    [ -r "$seed_module" ] && . "$seed_module"; echo '::warning::running-container baseline not seeded: last-good state already exists' >&2
   elif { [[ ! -r "$seed_module" ]] || . "$seed_module"; } && declare -F seed_baseline_from_running_container >/dev/null; then
     seed_baseline_from_running_container
   else
@@ -659,8 +695,7 @@ do_deploy() {
   if [ "$deploy_rc" -ne 0 ]; then
     log "deploy of $GIT_SHA failed (rc=$deploy_rc)"
   elif health_probe; then
-    echo "$GIT_SHA" > "$GOOD_TAG_FILE"
-    record_last_good_identity "$ACR_IMAGE:$GIT_SHA"
+    promote_last_good "$GIT_SHA" "$ACR_IMAGE:$GIT_SHA" || { log "last_good tag and digest were not recorded together" >&2; DEPLOY_OUTCOME="deploy_failed"; event exit; return 1; }
     DEPLOY_OUTCOME="deployed"
     log "deploy of ${GIT_SHA} healthy; recorded as last good"
     event exit

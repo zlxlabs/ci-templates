@@ -721,6 +721,23 @@ esac
     assert _all_recorded_argv(tmp_path)[3:] == expected
 
 
+def test_release_ci_templates_ref_defaults_to_template_major():
+    """F4: an @v2 caller that omits ci_templates_ref must not check out v1 scripts.
+
+    The workflow_call default is what GitHub substitutes, and the checkout step
+    consumes that input directly.
+    """
+    _, trigger = load()
+    spec = trigger["workflow_call"]["inputs"]["ci_templates_ref"]
+    assert spec["required"] is False
+    assert spec["default"] == "v2"
+    checkout = next(
+        step for step in load()[0]["jobs"]["release"]["steps"]
+        if step.get("name") == "Checkout ci-templates (release scripts)"
+    )
+    assert checkout["with"]["ref"] == "${{ inputs.ci_templates_ref }}"
+
+
 def test_release_files_tar_is_optional_fourth_transfer_after_always_sent_library():
     # 主脑本反馈（2026-11-09）裁决覆盖设计第 7 节第 5 条：即使
     # release_files_json 为 []，也 scp 脚本 + release_files.sh + manifest；只不产生、不传 tar。
