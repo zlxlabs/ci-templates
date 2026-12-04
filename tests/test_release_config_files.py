@@ -442,7 +442,7 @@ find_bound_services
 
     assert result.returncode != 0, result.stdout + result.stderr
     assert "could not list running containers for bind-mount detection" in result.stderr
-    assert "compose ps -q" in log.read_text()
+    assert any(line.startswith("compose ") and " ps -q" in line for line in log.read_text().splitlines())
 
 
 def test_unresolvable_bind_source_fails_with_path_before_compose_up(tmp_path):
@@ -464,7 +464,7 @@ def test_unresolvable_bind_source_fails_with_path_before_compose_up(tmp_path):
 
     assert result.returncode != 0, out
     assert f"could not resolve inspected bind source: {missing_source}" in out
-    assert "compose ps -q" in log.read_text()
+    assert any(line.startswith("compose ") and " ps -q" in line for line in log.read_text().splitlines())
     assert not any(" up -d" in line for line in log.read_text().splitlines())
     assert not (Path(env["STATE_DIR"]) / "last_good_release").exists()
 
@@ -673,6 +673,128 @@ printf 'SERVICES=%s\\n' "${FORCE_RECREATE_SERVICES[*]}"
     ).encode()
     assert rendered_log.read_bytes() == expected_rendered
     assert b"\\n" not in rendered_log.read_bytes()
+
+
+def _normalize_nested_compose(tmp_path, sha, nested_bytes):
+    """Real normalizer package whose only compose file lives under nested/."""
+    root = tmp_path / f"caller-{sha}"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "compose.yaml").write_bytes(nested_bytes)
+    manifest_path = tmp_path / f"{sha}.nested.manifest"
+    tar_path = tmp_path / f"{sha}.nested.files.tar"
+    result = subprocess.run(
+        [
+            "python3", str(REPO_ROOT / "scripts" / "normalize_release.py"),
+            "--images-json", json.dumps([
+                {"image_name": "frontend", "build_context": ".", "dockerfile": "Dockerfile"},
+                {"image_name": "backend", "build_context": ".", "dockerfile": "Dockerfile"},
+            ]),
+            "--probes-json", json.dumps([{"url": "http://localhost/frontend", "expect_status": 200}]),
+            "--files-json", json.dumps(["nested/compose.yaml"]),
+            "--repo-root", str(root),
+            "--files-tar-out", str(tar_path),
+            "--manifest-out", str(manifest_path),
+            "--builds-out", str(tmp_path / f"{sha}.nested.builds"),
+        ],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return manifest_path, tar_path
+
+
+def _compose_model_docker(path, log, model_log):
+    """Stand-in whose `config` prints the MODE of the compose file actually selected.
+
+    Selection follows Compose v5: `-f` files win; otherwise the project directory is
+    searched in the documented order, so a pre-existing root compose.yaml is what an
+    unscoped `compose config` reads.
+    """
+    write_exec(
+        path,
+        f'''#!/bin/bash
+printf '%s\n' "$*" >> "{log}"
+if [ "$1" = compose ]; then
+  files=()
+  args=("$@")
+  i=1
+  while [ "$i" -lt "$#" ]; do
+    if [ "${{args[$i]}}" = "-f" ] || [ "${{args[$i]}}" = "--file" ]; then
+      i=$((i + 1)); files+=("${{args[$i]}}")
+    fi
+    i=$((i + 1))
+  done
+  if [ "${{#files[@]}}" -eq 0 ]; then
+    for candidate in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+      if [ -f "$candidate" ]; then files=("$candidate"); break; fi
+    done
+  fi
+  mode=missing
+  for file in "${{files[@]}}"; do
+    found=$(sed -n 's/^[[:space:]]*MODE:[[:space:]]*//p' "$file" | head -n 1)
+    if [ -n "$found" ]; then mode="$found"; fi
+  done
+  if [[ " $* " == *" config --services "* ]] || [[ " $* " == *" config --images "* ]]; then
+    printf 'MODE=%s\n' "$mode" >> "{model_log}"
+  fi
+  if [[ " $* " == *" config --services "* ]]; then
+    printf 'frontend\nbackend\n'; exit 0
+  fi
+  if [[ " $* " == *" config --images "* ]]; then
+    printf 'frontend:%s\nbackend:%s\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"; exit 0
+  fi
+  if [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
+    printf 'frontend\tfrontend:%s\nbackend\tbackend:%s\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"; exit 0
+  fi
+  if [[ " $* " == *" ps -q --status running"* ]]; then
+    for arg in "$@"; do
+      case "$arg" in
+        frontend|backend) printf 'cid-%s\n' "$arg" ;;
+      esac
+    done
+    exit 0
+  fi
+  if [[ " $* " == *" up -d"* ]]; then exit 0; fi
+fi
+if [ "$1" = inspect ]; then printf 'sha256:%s\n' "${{2#cid-}}"; exit 0; fi
+if [ "$1" = image ] && [ "$2" = inspect ]; then
+  ref="$3"; base="${{ref##*/}}"; printf 'sha256:%s\n' "${{base%%:*}}"; exit 0
+fi
+exit 0
+''',
+    )
+
+
+def test_managed_nested_compose_file_is_the_file_compose_applies(tmp_path):
+    """F2: the compose file whose bytes were verified is the file Compose reads.
+
+    The packaged file is nested/compose.yaml (MODE=packaged). The deploy root already
+    holds compose.yaml (MODE=host). Applying the release must resolve MODE=packaged,
+    not the auto-discovered host file.
+    """
+    env, log = base(tmp_path)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nested").mkdir()
+    (deploy / "compose.yaml").write_text("services:\n  backend:\n    environment:\n      MODE: host\n")
+    manifest_path, tar_path = _normalize_nested_compose(
+        tmp_path, "abc123456789",
+        b"services:\n  backend:\n    environment:\n      MODE: packaged\n",
+    )
+    env.update(RELEASE_MANIFEST=str(manifest_path), RELEASE_FILES_TAR=str(tar_path))
+    model_log = tmp_path / "compose-model.log"
+    _compose_model_docker(Path(env["DOCKER_BIN"]), log, model_log)
+
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert (deploy / "nested" / "compose.yaml").read_bytes().endswith(b"MODE: packaged\n")
+    resolved = model_log.read_text().splitlines()
+    assert resolved and set(resolved) == {"MODE=packaged"}
+    applied = [
+        line for line in log.read_text().splitlines()
+        if line.startswith("compose ") and (" up -d" in line or " config " in line)
+    ]
+    assert applied, out
+    assert all(" -f nested/compose.yaml" in line or " --file nested/compose.yaml" in line for line in applied)
 
 
 def test_same_sha_with_managed_config_runs_full_apply_again(tmp_path):

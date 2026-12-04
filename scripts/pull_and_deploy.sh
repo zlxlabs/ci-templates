@@ -120,6 +120,42 @@ record_last_good_identity() {
   fi
 }
 
+# Commit the tag and its digest together. Writing the tag first and the digest
+# second lets a failed digest write keep the new tag while rollback still reads
+# the previous digest (ci-templates#113 F3). Each file is rewritten in place and
+# restored from its own backup when that write fails, so a permission error
+# cannot leave the new tag paired with the previous digest.
+promote_last_good() {
+  local tag="$1" ref="$2" digest="" backup=""
+  digest="$(image_digest_for_ref "$ref")"
+  backup="$(mktemp -d "${STATE_DIR}/.last-good-prev.XXXXXX")" || return 1
+  if [ -f "$GOOD_TAG_FILE" ] && ! cp -- "$GOOD_TAG_FILE" "$backup/tag"; then
+    rm -rf -- "$backup"
+    return 1
+  fi
+  if [ -f "$GOOD_DIGEST_FILE" ] && ! cp -- "$GOOD_DIGEST_FILE" "$backup/digest"; then
+    rm -rf -- "$backup"
+    return 1
+  fi
+  if ! printf '%s\n' "$tag" > "$GOOD_TAG_FILE"; then
+    rm -rf -- "$backup"
+    return 1
+  fi
+  if ! printf '%s\n' "$digest" > "$GOOD_DIGEST_FILE"; then
+    if [ -f "$backup/tag" ]; then cp -- "$backup/tag" "$GOOD_TAG_FILE" || true; fi
+    rm -rf -- "$backup"
+    return 1
+  fi
+  rm -rf -- "$backup"
+  IMAGE_DIGEST="$digest"
+  IMAGE_ID="$(image_id_for_ref "$ref")"
+  if [ -n "$digest" ]; then
+    log "recorded last good digest ${digest}"
+  else
+    log "last good digest unavailable for ${ref}; recorded an empty digest and will fall back to tag on rollback"
+  fi
+}
+
 json_quote() {
   local value="$1"
   value=${value//\\/\\\\}
@@ -659,8 +695,12 @@ do_deploy() {
   if [ "$deploy_rc" -ne 0 ]; then
     log "deploy of $GIT_SHA failed (rc=$deploy_rc)"
   elif health_probe; then
-    echo "$GIT_SHA" > "$GOOD_TAG_FILE"
-    record_last_good_identity "$ACR_IMAGE:$GIT_SHA"
+    if ! promote_last_good "$GIT_SHA" "$ACR_IMAGE:$GIT_SHA"; then
+      log "deploy of ${GIT_SHA} healthy but last_good tag and digest could not be recorded together" >&2
+      DEPLOY_OUTCOME="deploy_failed"
+      event exit
+      return 1
+    fi
     DEPLOY_OUTCOME="deployed"
     log "deploy of ${GIT_SHA} healthy; recorded as last good"
     event exit

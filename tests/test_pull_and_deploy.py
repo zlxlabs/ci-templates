@@ -450,7 +450,9 @@ def test_missing_deploy_outcome_is_internal_error_and_skips_receipt(tmp_path):
     )
     script = tmp_path / "pull_and_deploy.sh"
     script_text = SCRIPT.read_text().replace(
-        '    DEPLOY_OUTCOME="deploy_failed"\n', '    DEPLOY_OUTCOME=""\n', 1
+        '    DEPLOY_OUTCOME="deploy_failed"\n    event exit\n    return "$deploy_rc"\n',
+        '    DEPLOY_OUTCOME=""\n    event exit\n    return "$deploy_rc"\n',
+        1,
     )
     _write_exec(script, script_text)
 
@@ -2219,6 +2221,51 @@ def test_promoted_sha_reentry_pulls_missing_sha_before_reconcile(tmp_path):
     assert len(pull_indexes) == len(reconcile_indexes) == 1, docker_calls
     assert len(precheck_indexes) == 2, docker_calls
     assert precheck_indexes[0] < pull_indexes[0] < precheck_indexes[1] < reconcile_indexes[0], docker_calls
+
+
+def test_digest_write_failure_does_not_promote_tag_or_roll_back_to_stale_digest(tmp_path):
+    """F3: a failed digest write must not leave last_good_tag ahead of the digest.
+
+    A is deployed first. The digest file is then made unwritable. B's probe passes,
+    but the digest cannot be recorded, so the deploy must fail and both anchors must
+    stay on A. C then fails its probe; the rollback pull must use A's digest, and the
+    log must not claim the rollback returned to B.
+    """
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    _write_exec(
+        mock_dir / "docker",
+        _mock_docker_with_digest(Path(env["DOCKER_LOG"]), "sha256:digest-a"),
+    )
+
+    first = _run(env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    state = Path(env["STATE_DIR"])
+    assert (state / "last_good_tag").read_text().strip() == "abc1234"
+    assert (state / "last_good_digest").read_text().strip() == "sha256:digest-a"
+
+    (state / "last_good_digest").chmod(0o444)
+    env["GIT_SHA"] = "bbb2222"
+    Path(env["DOCKER_LOG"]).write_text("")
+    second = _run(env)
+    second_out = second.stdout + second.stderr
+    assert second.returncode != 0, second_out
+    assert (state / "last_good_tag").read_text().strip() == "abc1234"
+    assert (state / "last_good_digest").read_text().strip() == "sha256:digest-a"
+    assert "deploy of bbb2222 healthy; recorded as last good" not in second_out
+
+    (state / "last_good_digest").chmod(0o644)
+    env["GIT_SHA"] = "ccc3333"
+    _write_exec(mock_dir / "curl", _mock_curl("500"))
+    Path(env["DOCKER_LOG"]).write_text("")
+    third = _run(env)
+    third_out = third.stdout + third.stderr
+    docker_calls = Path(env["DOCKER_LOG"]).read_text().splitlines()
+    assert "pull registry.example.com/ns/demo@sha256:digest-a" in docker_calls
+    assert not any("@sha256:digest-b" in call or "@sha256:digest-c" in call for call in docker_calls)
+    assert "rollback to bbb2222 complete" not in third_out
+    assert (state / "last_good_tag").read_text().strip() == "abc1234"
 
 
 def test_promoted_sha_reentry_pull_failure_is_not_success(tmp_path):

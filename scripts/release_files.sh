@@ -37,6 +37,29 @@ is_compose_file_path() {
   esac
 }
 
+# The compose file whose bytes this release verified. Compose's own search would
+# otherwise read a same-named file already sitting in the deploy root, so every
+# compose invocation must name this path explicitly (ci-templates#113 F2).
+managed_compose_file() {
+  local relpath
+  for relpath in "${FILE_PATHS[@]}"; do
+    if is_compose_file_path "$relpath"; then
+      printf '%s\n' "$relpath"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prepend the managed compose file to a compose argument list. A host-owned
+# override keeps Compose's default merge; only the packaged file is pinned.
+compose_with_managed_file() {
+  local -n _compose_args="$1"
+  local relpath
+  relpath="$(managed_compose_file)" || return 0
+  _compose_args+=(-f "$relpath")
+}
+
 sha256_file() {
   local output
   output="$(sha256sum < "$1")" || return 1
@@ -167,6 +190,7 @@ find_bound_services() {
   FORCE_RECREATE_SERVICES=()
   [[ "${#REPLACED_FILE_PATHS[@]}" -gt 0 ]] || return 0
   local compose_args=(compose)
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
   running="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" ps -q)" || {
@@ -221,6 +245,7 @@ compose_release() {
   printf 'D3_RELEASE_TAG=%s\n' "$tag" > "$env_tmp" || return 1
   mv -f -- "$env_tmp" "$ENV_FILE" || return 1
   local compose_args=(compose)
+  compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   compose_args+=(--env-file "$ENV_FILE")
   local rendered_images config_rc=0 image_ref found_any line
@@ -276,6 +301,7 @@ compose_release() {
     done
     if [[ "${#selected_services[@]}" -gt 0 ]]; then
       local force_args=(compose)
+      compose_with_managed_file force_args
       if [[ -f "$DEPLOY_DIR/.env" ]]; then force_args+=(--env-file "$DEPLOY_DIR/.env"); fi
       force_args+=(--env-file "$ENV_FILE" up -d --no-deps --force-recreate "${selected_services[@]}")
       compose_rc=0
