@@ -33,12 +33,12 @@ def test_digest_write_failure_does_not_promote_tag_or_roll_back_to_stale_digest(
     assert (state / "last_good_tag").read_text().strip() == "abc1234"
     assert (state / "last_good_digest").read_text().strip() == "sha256:digest-a"
 
-    # Root ignores a read-only mode bit, so the failing write is a command
-    # inserted ahead of printf: it truncates the digest, then returns non-zero.
-    # The same stand-in fails for root and non-root.
+    # Root ignores a read-only mode bit, so inject a failing printf for B's
+    # digest write after truncating the digest file. The stand-in fails equally
+    # for root and non-root; the production writer still uses normal redirection.
     script = tmp_path / "pull_and_deploy.sh"
     failing_printf = (
-        'failing_printf() { if [ "$2" = "$GOOD_DIGEST_FILE" ]; then '
+        'failing_printf() { if [ "$GIT_SHA" = "bbb2222" ] && [ "${FUNCNAME[2]}" = "promote_last_good" ] && [ "$2" = "sha256:digest-a" ]; then '
         ': > "$GOOD_DIGEST_FILE"; return 1; fi; command printf "$@"; }\n'
         'printf() { failing_printf "$@"; }\n'
     )
