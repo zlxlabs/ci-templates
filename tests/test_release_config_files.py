@@ -712,6 +712,7 @@ def _compose_model_docker(path, log, model_log):
     write_exec(
         path,
         f'''#!/bin/bash
+exec 3>>"{model_log}"
 printf '%s\n' "$*" >> "{log}"
 if [ "$1" = compose ]; then
   files=()
@@ -729,12 +730,19 @@ if [ "$1" = compose ]; then
     done
   fi
   mode=missing
+  extra=absent
   for file in "${{files[@]}}"; do
     found=$(sed -n 's/^[[:space:]]*MODE:[[:space:]]*//p' "$file" | head -n 1)
     if [ -n "$found" ]; then mode="$found"; fi
+    found_extra=$(sed -n 's/^[[:space:]]*EXTRA:[[:space:]]*//p' "$file" | head -n 1)
+    if [ -n "$found_extra" ]; then extra="$found_extra"; fi
   done
-  if [[ " $* " == *" config --services "* ]] || [[ " $* " == *" config --images "* ]]; then
-    printf 'MODE=%s\n' "$mode" >> "{model_log}"
+  if [[ " $* " == *" config "* ]]; then
+    printf 'MODE=%s EXTRA=%s\n' "$mode" "$extra" >&3
+  fi
+  if [[ " $* " == *" config --format json"* ]]; then
+    printf '{{"services":{{"frontend":{{"image":"frontend:%s"}},"backend":{{"image":"backend:%s"}}}}}}' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
+    exit 0
   fi
   if [[ " $* " == *" config --services "* ]]; then
     printf 'frontend\nbackend\n'; exit 0
@@ -788,13 +796,43 @@ def test_managed_nested_compose_file_is_the_file_compose_applies(tmp_path):
     assert result.returncode == 0, out
     assert (deploy / "nested" / "compose.yaml").read_bytes().endswith(b"MODE: packaged\n")
     resolved = model_log.read_text().splitlines()
-    assert resolved and set(resolved) == {"MODE=packaged"}
+    assert resolved and set(resolved) == {"MODE=packaged EXTRA=absent"}
     applied = [
         line for line in log.read_text().splitlines()
         if line.startswith("compose ") and (" up -d" in line or " config " in line)
     ]
     assert applied, out
     assert all(" -f nested/compose.yaml" in line or " --file nested/compose.yaml" in line for line in applied)
+
+
+def test_managed_compose_file_keeps_host_override(tmp_path):
+    """An explicit -f must not drop the host override Compose used to merge."""
+    env, log = base(tmp_path)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nested").mkdir()
+    (deploy / "compose.override.yaml").write_text(
+        "services:\n  backend:\n    environment:\n      EXTRA: from-override\n"
+    )
+    manifest_path, tar_path = _normalize_nested_compose(
+        tmp_path, "abc123456789",
+        b"services:\n  backend:\n    environment:\n      MODE: packaged\n",
+    )
+    env.update(RELEASE_MANIFEST=str(manifest_path), RELEASE_FILES_TAR=str(tar_path))
+    model_log = tmp_path / "compose-model.log"
+    _compose_model_docker(Path(env["DOCKER_BIN"]), log, model_log)
+
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    applied = [
+        line for line in log.read_text().splitlines()
+        if line.startswith("compose ") and (" up -d" in line or " config " in line)
+    ]
+    assert applied, out
+    assert all(
+        " -f nested/compose.yaml -f compose.override.yaml" in line for line in applied
+    ), applied
+    assert set(model_log.read_text().splitlines()) == {"MODE=packaged EXTRA=from-override"}
 
 
 def test_same_sha_with_managed_config_runs_full_apply_again(tmp_path):

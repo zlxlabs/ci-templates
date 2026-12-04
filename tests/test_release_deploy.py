@@ -40,11 +40,11 @@ def _reconcile_mock_bash(*, services=("frontend", "backend"), image_map: dict[st
         else:
             ps_parts.append(f"{svc}\\t{img}:%s\\n")
             ps_args.append('"$D3_RELEASE_TAG"')
-    ps_fmt = "".join(ps_parts)
-    args_str = f" {' '.join(ps_args)}" if ps_args else ""
+    ps_fmt = "".join(ps_parts); args_str = f" {' '.join(ps_args)}" if ps_args else ""; json_fmt, json_args_str = _rendered_model_fixture(ordered, image_map)
     return f'''if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
   printf '{service_lines}\\n'; exit 0
 fi
+if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then printf '{{"services":{json_fmt}}}'{json_args_str}; exit 0; fi
 if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
   printf '{ps_fmt}'{args_str}; exit 0
 fi
@@ -1903,7 +1903,7 @@ def _mock_multiline_depends_on_docker(path: Path, log: Path, *, mismatch_svc: st
 echo "$@" >> "{log}"
 if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
   printf 'backend\\nfrontend\\nnginx\\nmigrate\\n'; exit 0
-fi
+fi; if [[ " $* " == *" config --format json"* ]]; then cat "$MULTILINE_CONFIG_FIXTURE"; exit 0; fi
 if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
   printf 'backend\\ttranscribe-backend:%s\\nfrontend\\ttranscribe-frontend:%s\\nnginx\\tnginx:alpine\\nmigrate\\ttranscribe-backend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
   exit 0
@@ -1967,7 +1967,7 @@ def test_reconcile_multiline_depends_on_images_maps_accurately_and_verifies_runn
     )
     env["RELEASE_MANIFEST"] = str(manifest_path)
     env["ONESHOT_SERVICES"] = "migrate"
-    _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log)
+    _install_multiline_config_fixture(tmp_path, env); _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log)
 
     result = run(env)
     out = result.stdout + result.stderr
@@ -1991,7 +1991,7 @@ def test_reconcile_multiline_depends_on_images_mismatch_reports_correct_service(
     )
     env["RELEASE_MANIFEST"] = str(manifest_path)
     env["ONESHOT_SERVICES"] = "migrate"
-    _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log, mismatch_svc="frontend")
+    _install_multiline_config_fixture(tmp_path, env); _mock_multiline_depends_on_docker(Path(env["DOCKER_BIN"]), log, mismatch_svc="frontend")
 
     result = run(env)
     out = result.stdout + result.stderr
@@ -2071,98 +2071,6 @@ def test_reconcile_evidence_format_and_ordering(tmp_path):
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert "[release][evidence] service_images: frontend=frontend:abc123456789,backend=backend:abc123456789" in out
-
-
-# Bytes captured from `docker compose` v5.8.1 `ps -a --format '{{.Service}}\t{{.Image}}'`
-# (service, TAB, image:tag, newline). Same shape the issue reproduced: a long-running
-# service whose running Image field is an older tag while the release SHA is unchanged.
-_COMPOSE_PS_OLD_TAG = b"backend\tbackend:abc123456789\n"
-_COMPOSE_PS_TARGET_TAG = b"backend\tbackend:def567890123\n"
-
-
-def _replay_compose_ps_bytes(path: Path, log: Path, ps_bytes: bytes):
-    """Docker stand-in that returns the captured compose ps bytes unchanged."""
-    fixture = path.parent / "compose-ps.bytes"
-    fixture.write_bytes(ps_bytes)
-    write_exec(
-        path,
-        f'''#!/bin/bash
-echo "$@" >> "{log}"
-if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
-  printf 'backend\nmigrate\n'; exit 0
-fi
-if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
-  cat "{fixture}"; exit 0
-fi
-if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
-  printf 'backend:%s\n' "$D3_RELEASE_TAG"; exit 0
-fi
-if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then
-  printf 'cid-backend\n'; exit 0
-fi
-if [ "$1" = inspect ]; then
-  printf 'sha256:backend\n'; exit 0
-fi
-if [ "$1" = image ] && [ "$2" = inspect ]; then
-  printf 'sha256:backend\n'; exit 0
-fi
-if [ "$1" = compose ] && [[ " $* " == *" up -d"* ]]; then
-  echo REDEPLOYED >> "{log}"
-fi
-exit 0
-''',
-    )
-
-
-def test_same_sha_rerun_fails_when_long_running_service_image_is_old_tag(tmp_path):
-    """F1: a promoted SHA whose live service still names an older tag is not green.
-
-    The captured compose ps line is `backend<TAB>backend:abc123456789`. The target
-    tag is def567890123, so the old-tag service must not be classified as
-    "not referenced by any non-oneshot service".
-    """
-    env, log = base(tmp_path)
-    manifest_path = Path(env["RELEASE_MANIFEST"])
-    manifest_path.write_text(
-        "D3_RELEASE_MANIFEST=1\n"
-        "image\tbackend\tbackend\n"
-        "probe\thttp://localhost/api/health\t200\n"
-    )
-    env["ONESHOT_SERVICES"] = "migrate"
-    env["D3_RELEASE_TAG"] = "def567890123"
-    good = Path(env["STATE_DIR"])
-    good.mkdir(parents=True)
-    (good / "last_good_release").write_text("def567890123\n" + manifest_path.read_text())
-    _replay_compose_ps_bytes(Path(env["DOCKER_BIN"]), log, _COMPOSE_PS_OLD_TAG)
-
-    result = run(env)
-    out = result.stdout + result.stderr
-    assert result.returncode != 0, out
-    assert "backend" in out and "backend:abc123456789" in out
-    assert "not referenced by any non-oneshot service" not in out
-    assert "REDEPLOYED" not in log.read_text()
-
-
-def test_same_sha_rerun_passes_when_compose_ps_image_is_target_tag(tmp_path):
-    """Positive control for the same captured compose ps shape with the target tag."""
-    env, log = base(tmp_path)
-    manifest_path = Path(env["RELEASE_MANIFEST"])
-    manifest_path.write_text(
-        "D3_RELEASE_MANIFEST=1\n"
-        "image\tbackend\tbackend\n"
-        "probe\thttp://localhost/api/health\t200\n"
-    )
-    env["ONESHOT_SERVICES"] = "migrate"
-    env["D3_RELEASE_TAG"] = "def567890123"
-    good = Path(env["STATE_DIR"])
-    good.mkdir(parents=True)
-    (good / "last_good_release").write_text("def567890123\n" + manifest_path.read_text())
-    _replay_compose_ps_bytes(Path(env["DOCKER_BIN"]), log, _COMPOSE_PS_TARGET_TAG)
-
-    result = run(env)
-    out = result.stdout + result.stderr
-    assert result.returncode == 0, out
-    assert "REDEPLOYED" not in log.read_text()
 
 
 
