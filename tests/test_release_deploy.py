@@ -1276,6 +1276,46 @@ exit 0
     assert "release-staged-image-restored" in out
 
 
+def test_staged_restore_failure_blocks_compose_up(tmp_path):
+    # Failure path (issue #132): staged images vanished and the restore pull
+    # is exhausted. deploy_group must fail BEFORE compose up: no `up -d` may
+    # run (compose must not resolve bare names via docker.io), and the
+    # failure must surface as the grep-able release-staged-image-restore-
+    # failed marker.
+    env, log = base(tmp_path)
+    busy = tmp_path / "busy.lock"
+    pull_count = tmp_path / "pull.count"
+    write_exec(
+        Path(env["DOCKER_BIN"]),
+        f'''#!/bin/bash
+echo "$@" >> "{log}"
+{_reconcile_mock_bash()}
+if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
+  printf 'frontend:%s\\nbackend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
+  exit 0
+fi
+if [ "$1" = pull ]; then
+  # Staging pulls (first 2) succeed; every in-lock restore pull fails.
+  n=$(cat "{pull_count}" 2>/dev/null || echo 0)
+  n=$((n + 1)); echo "$n" > "{pull_count}"
+  if [ "$n" -le 2 ]; then exit 0; fi
+  exit 1
+fi
+if [ "$1" = image ] && [ "$2" = inspect ]; then exit 1; fi
+exit 0
+''',
+    )
+    holder = _lock_holder(busy, seconds="0.2")
+    time.sleep(0.05)
+    env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="2")
+    result = run(env)
+    holder.wait(timeout=3)
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    assert "release-staged-image-restore-failed" in out
+    assert not any(line.endswith(" up -d") for line in log.read_text().splitlines()), log.read_text()
+
+
 def test_term_while_busy_lock_waiting_does_not_switch_release(tmp_path):
     env, log = base(tmp_path)
     busy = tmp_path / "busy.lock"
