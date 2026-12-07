@@ -386,10 +386,8 @@ ensure_staged_release_images() {
   for ((i = 0; i < ${#IMAGE_NAMES[@]}; i++)); do
     ref="${IMAGE_REFS[$i]}:${sha}"
     local_ref="${IMAGE_NAMES[$i]}:${sha}"
-    "$DOCKER_BIN" image inspect "$ref" >/dev/null 2>&1
-    ref_present=$?
-    "$DOCKER_BIN" image inspect "$local_ref" >/dev/null 2>&1
-    local_present=$?
+    ref_present=0; "$DOCKER_BIN" image inspect "$ref" >/dev/null 2>&1 || ref_present=$?
+    local_present=0; "$DOCKER_BIN" image inspect "$local_ref" >/dev/null 2>&1 || local_present=$?
     if (( ref_present == 0 && local_present == 0 )); then continue; fi
     if (( ref_present == 0 )); then
       "$DOCKER_BIN" tag "$ref" "$local_ref" || {
