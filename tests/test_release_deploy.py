@@ -1226,6 +1226,56 @@ exit 0
     assert "release-staged-image-restored" in out
 
 
+def test_staged_restore_pulls_missing_acr_full_name_even_when_local_short_name_exists(tmp_path):
+    # Self-heal path B (issue #132): the GC only reclaimed the ACR full name;
+    # the local short name is still there. Restoring ONLY the short name (or
+    # skipping the image entirely because "compose up can still run") is NOT
+    # enough: reconcile_release_images inspects the ACR full name and would
+    # fail with rc=5. The verify must re-pull the ACR full name.
+    env, log = base(tmp_path)
+    busy = tmp_path / "busy.lock"
+    sha = "abc123456789"
+    acr_pull_marker = tmp_path / "acr-frontend-pulled"
+    write_exec(
+        Path(env["DOCKER_BIN"]),
+        f'''#!/bin/bash
+echo "$@" >> "{log}"
+{_reconcile_mock_bash()}
+if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
+  printf 'frontend:%s\\nbackend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
+  exit 0
+fi
+if [ "$1" = pull ]; then
+  # Restore pulls are the 3rd+ pull (staging did 2): once the ACR full name
+  # of frontend is re-pulled, it exists again for reconcile.
+  n=$(cat "{tmp_path / 'pull.count'}" 2>/dev/null || echo 0)
+  n=$((n + 1)); echo "$n" > "{tmp_path / 'pull.count'}"
+  if [ "$n" -ge 3 ]; then touch "{acr_pull_marker}"; fi
+  exit 0
+fi
+if [ "$1" = tag ]; then exit 0; fi
+if [ "$1" = image ] && [ "$2" = inspect ]; then
+  if [ "$3" = "registry/ns/frontend:{sha}" ] && [ ! -f "{acr_pull_marker}" ]; then exit 1; fi
+  exit 0
+fi
+exit 0
+''',
+    )
+    holder = _lock_holder(busy, seconds="0.2")
+    time.sleep(0.05)
+    env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="2")
+    result = run(env)
+    holder.wait(timeout=3)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    lines = log.read_text().splitlines()
+    # The ACR full name was re-pulled in-lock (2 = staging + restore); the
+    # untouched backend image was pulled exactly once (staging only).
+    assert lines.count(f"pull registry/ns/frontend:{sha}") == 2, lines
+    assert lines.count(f"pull registry/ns/backend:{sha}") == 1, lines
+    assert "release-staged-image-restored" in out
+
+
 def test_term_while_busy_lock_waiting_does_not_switch_release(tmp_path):
     env, log = base(tmp_path)
     busy = tmp_path / "busy.lock"
