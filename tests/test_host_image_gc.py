@@ -58,6 +58,7 @@ def _install_standins(
     df_pcts: list[int],
     hang: bool = False,
     containers: list[tuple[str, str]] | None = None,
+    images: dict[str, str] | None = None,
 ) -> dict[str, Path]:
     log = tmp_path / "docker.argv"
     log.write_text("")
@@ -69,7 +70,8 @@ def _install_standins(
     if containers is None:
         containers = list(DEFAULT_CONTAINERS)
 
-    images = _images()
+    if images is None:
+        images = _images()
     inspect_cases = "\n".join(
         f"  {image_id}) printf '%s\\n' '{last_tag}' ;;"
         for image_id, last_tag in images.items()
@@ -171,6 +173,28 @@ def _run(tmp_path: Path, standins: dict[str, Path], extra: dict | None = None, t
 def _argv(standins: dict[str, Path]) -> list[str]:
     text = standins["log"].read_text()
     return [line for line in text.splitlines() if line]
+
+
+def test_go_and_rfc3339_last_tag_times(tmp_path: Path):
+    images = {
+        "sha256:one": "2026-12-06 13:28:24.618356 +0000 UTC",
+        "sha256:two": "2026-12-06 13:28:24.618356+0000 UTC",
+        "sha256:three": "2026-12-06 13:28:24.618356123 +0800 CST m=+0.123",
+        "sha256:four": "2026-12-06T14:55:28.533956539Z",
+        "sha256:five": "2026-12-06T13:28:24+08:00",
+        "sha256:six": "2026-12-06 13:28:24 -0500 EST",
+    }
+    standins = _install_standins(tmp_path, df_pcts=[10, 10], containers=[], images=images)
+    # Cutoff separates the UTC and +0800 representations of the same wall time.
+    result = _run(tmp_path, standins, {"GC_NOW_EPOCH": "1796810400"})
+    assert result.returncode == 0, result.stderr
+    calls = _argv(standins)
+    assert "image rm -f sha256:three" in calls
+    assert "image rm -f sha256:five" in calls
+    assert "image rm -f sha256:one" not in calls
+    assert "image rm -f sha256:two" not in calls
+    assert "image rm -f sha256:four" not in calls
+    assert "image rm -f sha256:six" not in calls
 
 
 def test_skips_cleanly_when_host_lock_is_held(tmp_path: Path):
