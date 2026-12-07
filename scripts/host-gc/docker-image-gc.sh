@@ -40,8 +40,15 @@ is_non_negative_integer() {
   [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+# Config thresholds reject 0: a 0% emergency line would never arm. A live df
+# reading may legitimately be 0 on an empty mount, so disk samples use
+# is_disk_percent instead.
 is_percent() {
   [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 100 ]
+}
+
+is_disk_percent() {
+  [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 0 ] && [ "$1" -le 100 ]
 }
 
 validate_config() {
@@ -134,16 +141,20 @@ def parse_last_tag(raw):
         parsed = parsed.replace(tzinfo=timezone.utc)
     return int(parsed.timestamp())
 
+# docker ps --format '{{.Image}}' is the tag from container creation. After
+# that tag moves or is removed, image inspect resolves a different id or
+# fails the whole pass. container inspect .Image is the sha256 id the
+# container is actually bound to.
+cids = [line.strip() for line in run(["ps", "-aq"]).splitlines() if line.strip()]
 referenced = set()
-for line in run(["ps", "-aq", "--no-trunc", "--format", "{{.Image}}"]).splitlines():
-    image_ref = line.strip()
-    if not image_ref:
-        continue
-    image_id = run(["image", "inspect", "--format", "{{.Id}}", image_ref]).strip()
-    if not image_id:
-        sys.stderr.write(f"host-image-gc container image id unreadable ref={image_ref}\n")
-        raise SystemExit(1)
-    referenced.add(image_id)
+if cids:
+    inspected = run(["container", "inspect", "--format", "{{.Image}}", *cids])
+    for line in inspected.splitlines():
+        image_id = line.strip()
+        if not image_id:
+            sys.stderr.write("host-image-gc container image id unreadable\n")
+            raise SystemExit(1)
+        referenced.add(image_id)
 
 ids = [
     line.strip()
@@ -184,7 +195,7 @@ PY
 
 require_percent() {
   local used="$1" path="$2"
-  is_percent "$used" || {
+  is_disk_percent "$used" || {
     gc_log "host-image-gc-invalid-config disk-used=${used} path=${path}"
     return 1
   }

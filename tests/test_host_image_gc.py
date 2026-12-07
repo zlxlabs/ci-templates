@@ -47,7 +47,18 @@ def _images() -> dict[str, str]:
     }
 
 
-def _install_standins(tmp_path: Path, *, df_pcts: list[int], hang: bool = False) -> dict[str, Path]:
+# (container id, image id the container is actually bound to). Two containers
+# share IMG_USED so the script must pass every cid to one container inspect.
+DEFAULT_CONTAINERS = [("c-used-a", IMG_USED), ("c-used-b", IMG_USED)]
+
+
+def _install_standins(
+    tmp_path: Path,
+    *,
+    df_pcts: list[int],
+    hang: bool = False,
+    containers: list[tuple[str, str]] | None = None,
+) -> dict[str, Path]:
     log = tmp_path / "docker.argv"
     log.write_text("")
     id_format = "{{.Id}}"
@@ -55,6 +66,8 @@ def _install_standins(tmp_path: Path, *, df_pcts: list[int], hang: bool = False)
     df_state.write_text("\n".join(str(p) for p in df_pcts) + "\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    if containers is None:
+        containers = list(DEFAULT_CONTAINERS)
 
     images = _images()
     inspect_cases = "\n".join(
@@ -62,6 +75,13 @@ def _install_standins(tmp_path: Path, *, df_pcts: list[int], hang: bool = False)
         for image_id, last_tag in images.items()
     )
     id_lines = "\n".join(f"printf '%s\\n' '{image_id}'" for image_id in images)
+    cid_lines = "\n".join(
+        f"    printf '%s\\n' '{cid}'" for cid, _image_id in containers
+    )
+    bound_cases = "\n".join(
+        f"      {cid}) printf '%s\\n' '{image_id}' ;;"
+        for cid, image_id in containers
+    )
     hang_line = "sleep 30" if hang else "true"
     docker_body = "\n".join([
         "#!/bin/bash",
@@ -69,9 +89,24 @@ def _install_standins(tmp_path: Path, *, df_pcts: list[int], hang: bool = False)
         hang_line,
         'case "$1 $2" in',
         '  "ps -aq")',
-        f"    printf '%s\\n' '{IMG_USED}'",
+        "    # Extra args are the old '{{.Image}}' format path. That prints the",
+        "    # creation tag, which now points at a different image.",
+        '    if [ "$#" -ne 2 ]; then printf \'%s\\n\' \'demo:moved\'; exit 0; fi',
+        cid_lines,
+        "    ;;",
+        '  "container inspect")',
+        "    shift 4",
+        '    for cid in "$@"; do',
+        '      case "$cid" in',
+        bound_cases,
+        "        *) printf 'unexpected-cid %s\\n' \"$cid\" >&2; exit 97 ;;",
+        "      esac",
+        "    done",
         "    ;;",
         '  "image inspect")',
+        "    # Resolving the moved tag yields the tag's current id, not the",
+        "    # container's bound id. A correct GC never takes this branch.",
+        "    if [ \"$5\" = 'demo:moved' ]; then printf '%s\\n' 'sha256:not-bound'; exit 0; fi",
         f"    if [ \"$4\" = '{id_format}' ]; then printf '%s\\n' \"$5\"; exit 0; fi",
         '    case "$5" in',
         inspect_cases,
@@ -164,6 +199,12 @@ def test_normal_tier_removes_only_stale_unreferenced_by_last_tag_time(tmp_path: 
     argv = _argv(standins)
     removed = [line for line in argv if line.startswith("image rm")]
     assert removed == [f"image rm -f {IMG_STALE}"]
+    # Bound image id comes from container inspect, not from ps .Image.
+    assert "ps -aq" in argv
+    assert not any(line.startswith("ps ") and line != "ps -aq" for line in argv)
+    assert "container inspect --format {{.Image}} c-used-a c-used-b" in argv
+    assert not any("demo:moved" in line for line in argv)
+    assert not any(line.startswith("image inspect") and "{{.Id}}" in line for line in argv)
     assert "image prune -af" not in argv
     assert "builder prune -f" in argv
     assert not any("until=" in line for line in argv)
@@ -171,6 +212,27 @@ def test_normal_tier_removes_only_stale_unreferenced_by_last_tag_time(tmp_path: 
     assert "reason=container-ref" in res.stdout
     assert "reason=last-tag-missing" in res.stdout
     assert f"remove id={IMG_STALE}" in res.stdout
+
+
+def test_no_containers_skips_container_inspect(tmp_path: Path):
+    standins = _install_standins(tmp_path, df_pcts=[40, 40], containers=[])
+    res = _run(tmp_path, standins)
+    assert res.returncode == 0, res.stdout + res.stderr
+    argv = _argv(standins)
+    assert "ps -aq" in argv
+    assert not any(line.startswith("container inspect") for line in argv)
+    removed = [line for line in argv if line.startswith("image rm")]
+    assert removed == [f"image rm -f {IMG_STALE}", f"image rm -f {IMG_USED}"]
+
+
+def test_zero_disk_percent_stays_in_normal_tier(tmp_path: Path):
+    standins = _install_standins(tmp_path, df_pcts=[0, 0])
+    res = _run(tmp_path, standins)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "host-image-gc-invalid-config" not in res.stdout + res.stderr
+    assert "disk-used-pct=0" in res.stdout
+    assert "tier=normal" in res.stdout
+    assert f"image rm -f {IMG_STALE}" in _argv(standins)
 
 
 def test_emergency_tier_prunes_while_holding_lock_then_exits_zero(tmp_path: Path):
@@ -231,6 +293,16 @@ def test_invalid_config_fails_before_any_docker_call(tmp_path: Path):
     res = _run(tmp_path, standins, {"GC_LOCK_WAIT_SECONDS": "-1"})
     assert res.returncode != 0
     assert "host-image-gc-invalid-config" in res.stdout
+
+    res = _run(tmp_path, standins, {"GC_EMERGENCY_DISK_PCT": "0"})
+    assert res.returncode != 0
+    assert "host-image-gc-invalid-config" in res.stdout
+    assert _argv(standins) == []
+
+    res = _run(tmp_path, standins, {"GC_ALERT_DISK_PCT": "0"})
+    assert res.returncode != 0
+    assert "host-image-gc-invalid-config" in res.stdout
+    assert _argv(standins) == []
 
 
 def test_systemd_unit_is_oneshot_timer_without_until_filter():
