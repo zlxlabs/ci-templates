@@ -186,7 +186,7 @@ def test_go_and_rfc3339_last_tag_times(tmp_path: Path):
     }
     standins = _install_standins(tmp_path, df_pcts=[10], containers=[], images=images)
     # Cutoff separates the UTC and +0800 representations of the same wall time.
-    result = _run(tmp_path, standins, {"GC_NOW_EPOCH": "1796868000"})
+    result = _run(tmp_path, standins, {"GC_NOW_EPOCH": "1796810400"})
     assert result.returncode == 0, result.stderr
     calls = _argv(standins)
     assert "image rm -f sha256:three" in calls
