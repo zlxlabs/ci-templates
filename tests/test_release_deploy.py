@@ -965,6 +965,9 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
   case "$3" in
     registry/ns/frontend:abc123456789) exit 0 ;;
     backend:abc123456789) exit 0 ;;
+    # The new release's images were staged (pull+tag) out-of-lock before this
+    # inspect runs, so they exist locally — like real docker would report.
+    *:def567890123) exit 0 ;;
     *) exit 1 ;;
   esac
 fi
@@ -1146,6 +1149,38 @@ def test_busy_lock_release_does_not_repeat_staged_pulls(tmp_path):
     holder.wait(timeout=3)
     assert result.returncode == 0, result.stdout + result.stderr
     assert log.read_text().count("pull ") == 2
+
+
+def test_staged_images_verified_inside_lock_without_extra_pulls(tmp_path):
+    # Happy path (issue #132): after out-of-lock staging both refs of every
+    # declared image still exist locally, so the in-lock verify must not pull
+    # anything — but it MUST have actually inspected both the ACR full name
+    # and the local short name of each staged image (ci-templates#132
+    # invariant 2). Without the verify, a GC that reclaimed the staged tags
+    # during the busy-lock wait would go unnoticed.
+    env, log = base(tmp_path)
+    busy = tmp_path / "busy.lock"
+    holder = _lock_holder(busy, seconds="0.2")
+    time.sleep(0.05)
+    env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="2")
+    result = run(env)
+    holder.wait(timeout=3)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    lines = log.read_text().splitlines()
+    sha = "abc123456789"
+    # Out-of-lock staging pulls each declared image exactly once (prefer_local=0).
+    assert lines.count(f"pull registry/ns/frontend:{sha}") == 1, lines
+    assert lines.count(f"pull registry/ns/backend:{sha}") == 1, lines
+    # Inside the lock, both refs of every staged image were re-verified.
+    # Reconcile's `image inspect ... --format` calls are excluded on purpose;
+    # the bare two-argument form only comes from the staged-image verify.
+    bare_inspects = [l for l in lines if l.startswith("image inspect ") and " --format " not in l]
+    assert f"image inspect registry/ns/frontend:{sha}" in bare_inspects
+    assert f"image inspect registry/ns/backend:{sha}" in bare_inspects
+    assert f"image inspect frontend:{sha}" in bare_inspects
+    assert f"image inspect backend:{sha}" in bare_inspects
+    assert "release-staged-image-restored" not in out
 
 
 def test_term_while_busy_lock_waiting_does_not_switch_release(tmp_path):
