@@ -373,6 +373,54 @@ compose_release() {
   return 0
 }
 
+# Out-of-lock staging can sit behind the busy lock for minutes, and a host
+# image GC (which must hold HOST_LOCK, see README) could still have reclaimed
+# the staged tags before this deploy won the lock. Re-verify every declared
+# image inside the lock: both the ACR full name (needed by
+# reconcile_release_images) and the local short name (needed by compose up
+# without a docker.io fallback) must exist locally; restore whatever vanished.
+# This file deliberately contains zero image-deletion code — the GC contract
+# is documented in README (host image GC section).
+ensure_staged_release_images() {
+  local sha="$1" i ref local_ref attempt ref_present=0 local_present=0
+  for ((i = 0; i < ${#IMAGE_NAMES[@]}; i++)); do
+    ref="${IMAGE_REFS[$i]}:${sha}"
+    local_ref="${IMAGE_NAMES[$i]}:${sha}"
+    "$DOCKER_BIN" image inspect "$ref" >/dev/null 2>&1
+    ref_present=$?
+    "$DOCKER_BIN" image inspect "$local_ref" >/dev/null 2>&1
+    local_present=$?
+    if (( ref_present == 0 && local_present == 0 )); then continue; fi
+    if (( ref_present == 0 )); then
+      "$DOCKER_BIN" tag "$ref" "$local_ref" || {
+        echo "::error::release-staged-image-restore-failed image=${local_ref} action=retag" >&2
+        return 1
+      }
+      echo "[release][staged-verify] release-staged-image-restored image=${local_ref} action=retag"
+      continue
+    fi
+    attempt=1
+    while (( attempt <= PULL_RETRIES )); do
+      if "$DOCKER_BIN" pull "$ref"; then break; fi
+      log "pull ${ref} failed (${attempt}/${PULL_RETRIES})"
+      check_pending || return 130
+      if (( attempt == PULL_RETRIES )); then
+        echo "::error::release-staged-image-restore-failed image=${ref} action=pull" >&2
+        return 1
+      fi
+      sleep "$((PULL_RETRY_DELAY * attempt))"
+      attempt=$((attempt + 1))
+    done
+    check_pending || return 130
+    "$DOCKER_BIN" tag "$ref" "$local_ref" || {
+      echo "::error::release-staged-image-restore-failed image=${local_ref} action=retag" >&2
+      return 1
+    }
+    echo "[release][staged-verify] release-staged-image-restored image=${ref} action=pull-retag"
+  done
+  return 0
+}
+
 deploy_group() {
   local sha="$1" manifest="$2" staged="${3:-0}" prefer_local="${4:-0}"
   load_manifest "$manifest" || return 1
@@ -393,7 +441,11 @@ deploy_group() {
   if [[ "$ROLLBACK_MODE" -eq 1 && "${#FILE_PATHS[@]}" -eq 0 ]]; then
     echo "[release][config-rollback] sha=$sha result=skipped-no-file-records"
   fi
-  if [[ "$staged" -eq 0 ]]; then pull_and_retag "$sha" "$prefer_local" || return 1; fi
+  if [[ "$staged" -eq 0 ]]; then
+    pull_and_retag "$sha" "$prefer_local" || return 1
+  else
+    ensure_staged_release_images "$sha" || return 1
+  fi
   install_release_files "$sha" || return 1
   verify_live_files || return 1
   if [[ "$ROLLBACK_MODE" -eq 1 && "${#FILE_PATHS[@]}" -gt 0 ]]; then echo "[release][config-rollback] sha=$sha result=restored"; fi
