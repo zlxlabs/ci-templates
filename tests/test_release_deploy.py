@@ -1183,6 +1183,49 @@ def test_staged_images_verified_inside_lock_without_extra_pulls(tmp_path):
     assert "release-staged-image-restored" not in out
 
 
+def test_staged_images_restored_after_gc_inside_lock(tmp_path):
+    # Self-heal path A (issue #132): the host GC reclaimed BOTH tags of every
+    # staged image during the busy-lock wait. The in-lock verify must re-pull
+    # each ACR full name and re-tag the local short name before compose up.
+    env, log = base(tmp_path)
+    busy = tmp_path / "busy.lock"
+    sha = "abc123456789"
+    write_exec(
+        Path(env["DOCKER_BIN"]),
+        f'''#!/bin/bash
+echo "$@" >> "{log}"
+{_reconcile_mock_bash()}
+if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
+  printf 'frontend:%s\\nbackend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
+  exit 0
+fi
+if [ "$1" = pull ]; then exit 0; fi
+if [ "$1" = tag ]; then exit 0; fi
+if [ "$1" = image ] && [ "$2" = inspect ]; then
+  # GC removed both tags of every declared image (bare inspect misses);
+  # reconcile's --format inspect is handled by the fixture above.
+  exit 1
+fi
+exit 0
+''',
+    )
+    holder = _lock_holder(busy, seconds="0.2")
+    time.sleep(0.05)
+    env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="2")
+    result = run(env)
+    holder.wait(timeout=3)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    lines = log.read_text().splitlines()
+    # One staging pull + one restore pull per image; one staging tag + one
+    # restore tag per image.
+    assert lines.count(f"pull registry/ns/frontend:{sha}") == 2, lines
+    assert lines.count(f"pull registry/ns/backend:{sha}") == 2, lines
+    assert lines.count(f"tag registry/ns/frontend:{sha} frontend:{sha}") == 2, lines
+    assert lines.count(f"tag registry/ns/backend:{sha} backend:{sha}") == 2, lines
+    assert "release-staged-image-restored" in out
+
+
 def test_term_while_busy_lock_waiting_does_not_switch_release(tmp_path):
     env, log = base(tmp_path)
     busy = tmp_path / "busy.lock"
