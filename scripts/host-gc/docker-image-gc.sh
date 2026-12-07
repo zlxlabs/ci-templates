@@ -105,6 +105,7 @@ gc_normal() {
   local cutoff_epoch="$1"
   GC_CUTOFF_EPOCH="$cutoff_epoch" DOCKER_BIN="$DOCKER_BIN" python3 - <<'PY'
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -123,19 +124,12 @@ def parse_last_tag(raw):
     text = raw.strip()
     if not text or text in {"<no value>", "null"} or text.startswith("0001-01-01"):
         return None
+    # Go time.Time.String adds a zone name and optionally a monotonic reading.
+    text = re.sub(r"\s+[A-Za-z][A-Za-z0-9_+/-]*(?:\s+m=[+-]\S+)?$", "", text)
+    text = re.sub(r"\s*([+-]\d{2}):?(\d{2})$", r"\1:\2", text)
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    # Docker emits nanoseconds; datetime accepts microseconds.
-    if "." in text:
-        head, tail = text.split(".", 1)
-        tz = ""
-        for mark in ("+", "-"):
-            idx = tail.find(mark)
-            if idx > 0:
-                tz = tail[idx:]
-                tail = tail[:idx]
-                break
-        text = f"{head}.{tail[:6]}{tz}"
     parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
