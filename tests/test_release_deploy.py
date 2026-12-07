@@ -965,6 +965,9 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
   case "$3" in
     registry/ns/frontend:abc123456789) exit 0 ;;
     backend:abc123456789) exit 0 ;;
+    # The new release's images were staged (pull+tag) out-of-lock before this
+    # inspect runs, so they exist locally — like real docker would report.
+    *:def567890123) exit 0 ;;
     *) exit 1 ;;
   esac
 fi

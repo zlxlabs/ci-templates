@@ -81,6 +81,22 @@ rename 保证原子性）；`last_good_sha` / `last_good_manifest` 是提交后�
 基镜像、锁定依赖；两次发布之间新增/删除/改名了镜像后，旧版本回滚不受
 支持——脚本会显式拒绝并保持容器现状，返回 `rc=4`，绝不做部分回滚，需要立即人工介入。
 
+### 宿主机镜像 GC 契约
+
+同一台宿主机上的 Docker 镜像清理（人工或 cron/timer 脚本）必须遵守以下契约，否则会把
+并发部署或回滚打断（issue #132）：
+
+- **必须持锁**：任何 `docker image prune` / `docker rmi` 只允许在持有
+  `/var/lock/fleet-deploy.lock`（`flock` 独占）时执行；拿不到锁（短超时）就直接跳过本次
+  清理，绝不无锁清理。
+- **绝不触碰 `.deploy-state/**`**：回滚所需的 `last_good_release`、`last_good_manifest`、
+  `last_good_sha` 与 `files/<sha>.tar` 完全不受镜像清理影响，清理脚本禁止读写或删除该目录。
+- **部署脚本自身零清理代码**：`ci-templates` 的两个部署 lane（`pull_and_deploy.sh` 与
+  `build-deploy-release.yml` 远端脚本）不做任何镜像删除；release lane 在锁内还会逐项核验
+  本次声明镜像的 ACR 全名与本地短名，缺失即补拉/retag（`release-staged-image-restored`），
+  补拉失败则阻止 `compose up`（`release-staged-image-restore-failed`），因此持锁外的偶发
+  误清不会把坏版本判为健康，只会让当次部署显式失败。
+
 ### 随发布下发 compose 与配置文件（`release_files_json`，可选·opt-in）
 
 默认 `release_files_json: "[]"`：与没有这个输入时行为逐字节一致——compose 和配置文件
