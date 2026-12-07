@@ -1,0 +1,9 @@
+[Unit]
+Description=Reclaim unreferenced Docker images under the fleet deploy lock (d3-docker-image-gc)
+After=docker.service
+
+[Service]
+Type=oneshot
+# 安装时把 __DEPLOY_USER__ / __GC_SH__ 换成 ssh_user 及其家目录下的 docker-image-gc.sh。
+User=__DEPLOY_USER__
+ExecStart=__GC_SH__

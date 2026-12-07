@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reclaim unreferenced Docker images (d3-docker-image-gc)
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
