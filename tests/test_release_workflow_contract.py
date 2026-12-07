@@ -766,3 +766,146 @@ def test_release_files_tar_is_optional_fourth_transfer_after_always_sent_library
     assert "*files.tar" not in run
     assert "${{ inputs.release_files_json }}" not in run
     assert "remote_files" in text
+
+
+# --- local registry (#132): same resolution as build-deploy.yml, passed only to push_to_acr.sh ---
+# The resolve_registry step is the producer that serializes local_registry into GITHUB_OUTPUT.
+# Tests below execute that script and assert the bytes, then assert the build step hands the
+# resolved value to push_to_acr.sh without rewriting alias targets onto the local registry.
+
+
+def _release_step_by_id(raw, step_id):
+    return next(
+        step for step in raw["jobs"]["release"]["steps"] if step.get("id") == step_id
+    )
+
+
+def _parse_github_output(text):
+    result = {}
+    for line in text.splitlines():
+        name, _, value = line.partition("=")
+        result[name] = value
+    return result
+
+
+def _run_release_resolve_registry(step, input_local_registry, input_runner, var_local_registry, tmp_path):
+    output_path = tmp_path / "resolve_registry_output"
+    completed = subprocess.run(
+        ["bash", "-c", step["run"]],
+        text=True,
+        capture_output=True,
+        env=os.environ | {
+            "INPUT_LOCAL_REGISTRY": input_local_registry,
+            "INPUT_RUNNER": input_runner,
+            "VAR_LOCAL_REGISTRY": var_local_registry,
+            "GITHUB_OUTPUT": str(output_path),
+        },
+        check=False,
+    )
+    parsed = _parse_github_output(output_path.read_text()) if output_path.exists() else {}
+    return completed, parsed, output_path
+
+
+def _single_image_workflow():
+    raw = yaml.safe_load(WORKFLOW.with_name("build-deploy.yml").read_text())
+    return raw, raw.get("on", raw.get(True))
+
+
+def test_release_local_registry_input_matches_single_image_lane():
+    release = load()[1]["workflow_call"]["inputs"]["local_registry"]
+    single = _single_image_workflow()[1]["workflow_call"]["inputs"]["local_registry"]
+    assert release["required"] is False
+    assert release["default"] == ""
+    assert release["type"] == "string"
+    assert release == single
+
+
+def test_release_resolve_registry_step_matches_single_image_lane():
+    release = _release_step_by_id(load()[0], "resolve_registry")
+    single = next(
+        step for step in _single_image_workflow()[0]["jobs"]["build-deploy"]["steps"]
+        if step.get("id") == "resolve_registry"
+    )
+    assert release["env"] == {
+        "INPUT_LOCAL_REGISTRY": "${{ inputs.local_registry }}",
+        "INPUT_RUNNER": "${{ inputs.runner }}",
+        "VAR_LOCAL_REGISTRY": "${{ vars.LOCAL_REGISTRY }}",
+    }
+    assert release["env"] == single["env"]
+    assert release["run"] == single["run"]
+
+
+@pytest.mark.parametrize(
+    ("explicit", "runner", "variable", "expected"),
+    [
+        ("off", "self", "var.example:5001", ""),
+        ("none", "self", "var.example:5001", ""),
+        ("explicit.example:5001", "self", "var.example:5001", "explicit.example:5001"),
+        ("", "self", "var.example:5001", "var.example:5001"),
+        ("", "self", "", ""),
+        ("", "hosted", "var.example:5001", ""),
+    ],
+)
+def test_release_resolve_registry_writes_github_output(explicit, runner, variable, expected, tmp_path):
+    step = _release_step_by_id(load()[0], "resolve_registry")
+    completed, parsed, output_path = _run_release_resolve_registry(
+        step, explicit, runner, variable, tmp_path
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output_path.read_bytes() == f"local_registry={expected}\n".encode()
+    assert parsed["local_registry"] == expected
+
+
+@pytest.mark.parametrize(
+    "bad", ["registry.example:5001\nevil=1", "registry.example:5001\rinjected=1"]
+)
+def test_release_resolve_registry_rejects_newline_in_output(bad, tmp_path):
+    step = _release_step_by_id(load()[0], "resolve_registry")
+    completed, parsed, output_path = _run_release_resolve_registry(step, "", "self", bad, tmp_path)
+    assert completed.returncode != 0
+    assert "::error::" in completed.stdout + completed.stderr
+    assert not output_path.exists()
+    assert "local_registry" not in parsed
+    assert "evil" not in parsed and "injected" not in parsed
+
+
+def test_release_build_step_passes_resolved_local_registry_to_push_to_acr_only(tmp_path):
+    build = next(
+        step for step in load()[0]["jobs"]["release"]["steps"]
+        if step.get("name") == "Build and push each unique image artifact"
+    )
+    assert build["env"]["LOCAL_REGISTRY"] == "${{ steps.resolve_registry.outputs.local_registry }}"
+    run = build["run"]
+    # Alias publication stays on ACR. Do not splice LOCAL_REGISTRY into alias targets.
+    assert "LOCAL_REGISTRY" not in run
+    assert 'source="${ACR_REGISTRY}/${ACR_NAMESPACE}/${canonical}:${GIT_SHA}"' in run
+    assert 'target="${ACR_REGISTRY}/${ACR_NAMESPACE}/${image_name}:${GIT_SHA}"' in run
+
+    scripts = tmp_path / "ci-templates" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "push_to_acr.sh").write_text(
+        'printf "LOCAL_REGISTRY=%s\nIMAGE_NAME=%s\n" "${LOCAL_REGISTRY-UNSET}" "$IMAGE_NAME" '
+        '>> "$RUNNER_TEMP/push.seen"\n'
+    )
+    (scripts / "push_alias_to_acr.sh").write_text(
+        'printf "ALIAS %s %s\n" "$SOURCE_IMAGE" "$TARGET_IMAGE" >> "$RUNNER_TEMP/alias.seen"\n'
+    )
+    (tmp_path / "d3-release.builds").write_bytes(
+        b"D3_RELEASE_BUILDS=1\n"
+        b"build\tfrontend\t.\tDockerfile\tfrontend\tfrontend\n"
+    )
+    (tmp_path / "d3-release.build-args").mkdir()
+    env = {
+        "PATH": os.environ["PATH"],
+        "RUNNER_TEMP": str(tmp_path),
+        "ACR_REGISTRY": "registry.example",
+        "ACR_NAMESPACE": "namespace",
+        "GIT_SHA": "abc123",
+        "DOCKER_BIN": "docker",
+        "LOCAL_REGISTRY": "var.example:5001",
+    }
+    subprocess.run(["bash", "-c", run], env=env, cwd=tmp_path, check=True)
+    assert (tmp_path / "push.seen").read_text() == (
+        "LOCAL_REGISTRY=var.example:5001\nIMAGE_NAME=frontend\n"
+    )
+    assert not (tmp_path / "alias.seen").exists()

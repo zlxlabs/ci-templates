@@ -86,6 +86,11 @@ on:
         required: false
         default: "v2"
         type: string
+      local_registry:
+        description: "Local-network registry mirror host:port (e.g. a tailnet MagicDNS name:5001), used as the primary push/pull target for this deploy; ACR remains the offsite archive + fallback. Default (empty): runner=self falls back to the org/repo Variable LOCAL_REGISTRY (whole fleet enables the local registry with zero per-repo config); runner=hosted keeps it disabled (GitHub-hosted runners cannot reach the internal registry). An explicit non-empty value wins over the Variable; pass 'off' or 'none' to explicitly disable it for a single caller."
+        required: false
+        default: ""
+        type: string
     # Deliberately the same six explicit secrets as build-deploy.yml.
     secrets:
       ACR_USERNAME:
@@ -188,12 +193,44 @@ jobs:
           printf '%s\n' "$ACR_PASSWORD" | docker login \
             "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin
 
+      # 2026-12-03 (gate-hub#2837): self 模式默认继承组织/仓库级 Variable
+      # LOCAL_REGISTRY —— 全组织零配置启用内网 :buildcache 与内网拉取,
+      # 不必逐仓手动配置。hosted 模式保持关闭(GitHub-hosted runner 够不到内网
+      # registry);显式 input 优先;传 off/none 是显式禁用的逃生口。
+      # 解析写在 bash 里而不是 Actions 表达式:`A && '' || B` 这类三元在 Actions
+      # 里把空串当 falsy,分不清「显式空」与「回退到 var」,正是本步骤要区分的。
+      - name: Resolve local registry (self falls back to vars.LOCAL_REGISTRY)
+        id: resolve_registry
+        env:
+          INPUT_LOCAL_REGISTRY: ${{ inputs.local_registry }}
+          INPUT_RUNNER: ${{ inputs.runner }}
+          VAR_LOCAL_REGISTRY: ${{ vars.LOCAL_REGISTRY }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_LOCAL_REGISTRY" = "off" ] || [ "$INPUT_LOCAL_REGISTRY" = "none" ]; then
+            resolved=""
+          elif [ -n "$INPUT_LOCAL_REGISTRY" ]; then
+            resolved="$INPUT_LOCAL_REGISTRY"
+          elif [ "$INPUT_RUNNER" = "self" ] && [ -n "$VAR_LOCAL_REGISTRY" ]; then
+            resolved="$VAR_LOCAL_REGISTRY"
+          else
+            resolved=""
+          fi
+          # GITHUB_OUTPUT 是行分隔的 key=value:值里带换行会被当成新的一条输出
+          # (可注入伪造的 step output)。含换行/回车一律 fail loud,不写输出。
+          if [[ "$resolved" == *$'\n'* || "$resolved" == *$'\r'* ]]; then
+            echo "::error::resolved local_registry contains a newline; refusing to write it to GITHUB_OUTPUT"
+            exit 1
+          fi
+          printf 'local_registry=%s\n' "$resolved" >> "$GITHUB_OUTPUT"
+
       - name: Build and push each unique image artifact
         env:
           ACR_REGISTRY: ${{ inputs.acr_registry }}
           ACR_NAMESPACE: ${{ inputs.acr_namespace }}
           GIT_SHA: ${{ steps.sha.outputs.git_sha }}
           DOCKER_BIN: docker
+          LOCAL_REGISTRY: ${{ steps.resolve_registry.outputs.local_registry }}
         run: |
           set -euo pipefail
           build_args_dir="$RUNNER_TEMP/d3-release.build-args"
