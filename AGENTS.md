@@ -1,7 +1,13 @@
 # AGENTS.md — ci-templates
 
 给在本仓工作的 AI agent 的项目级约定。人类读 `README.md`（仓库结构、契约、发布流程都在那里，本文不重复）。
-仓专属事实见 `docs/project-memory.md`。
+## 开工必读（按序）
+
+1. 最新交接单：`~/projects/personal/agent-config/scripts/worklog/agent-worklog.sh show --latest --here`，或使用 pickup 技能。
+2. 仓专属 memory 检索：`python3 ~/projects/personal/agent-config/scripts/memory/memory_read.py --memory-dir ~/projects/personal/agent-records/memory/repos/ci-templates --search '<任务实体词>'`。
+3. 本仓契约文档：`README.md`。
+
+本仓不设 `WORKLOG.md` / `docs/project-memory.md`；事实与偏好只进 memory，落点表见 agent-config `memory/README.md`。
 
 ## 与 gate-hub 的关系
 
