@@ -460,9 +460,21 @@ on-call 必须上机看，不能当成「未上线、无需处理」。
 
 ### 回滚前现场取证
 
-回滚 compose 会永久销毁新版本容器的日志，因此脚本在**回滚之前**先把现场写入 workflow 日志：
-`docker compose ps`、容器尾部日志，以及探针每次尝试的 HTTP code 与 curl 退出码。三段证据统一使用
-`[deploy][evidence]` 前缀，格式分别是 `compose-ps`、`container-logs`、`probe-attempts`；例如：
+回滚 compose 会永久销毁新版本容器的日志，因此脚本在**回滚之前**先把现场取下：`docker compose ps`、
+容器尾部日志，以及探针每次尝试的 HTTP code 与 curl 退出码。这三段证据统一使用
+`[deploy][evidence]` 前缀。
+
+其中 `compose-ps` 与 `container-logs` 的**正文只落主机上的取证文件**：`STATE_DIR` 下
+`evidence-<kind>-<sha|tag>-XXXXXX.log`，权限 `0600`（`mktemp` 在 `umask 077` 下创建，生来就是 0600），
+同一类型只保留最近 20 份，其余自动清理。Actions 日志里只留路径、行数和退出码，不带正文——
+远端脚本的 stdout 会被原样 print 进公开仓的 Actions 日志，而容器日志里可能有凭据或业务数据。
+需要正文就上机读那个文件：
+
+```
+[deploy][evidence] container-logs file=/opt/demo/.deploy-state/evidence-container-logs-abc1234-Ab3dEf.log lines=100 rc=0
+```
+
+`probe-attempts` 仍直接打在日志里（只有 HTTP code 与 curl 退出码，没有正文）：
 
 ```
 [deploy][evidence] probe-attempts: 000(curl=28),000(curl=28),000(curl=7)
