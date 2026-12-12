@@ -1822,6 +1822,11 @@ def test_busy_lock_flock_error_fails_without_receipt(tmp_path):
 
 
 def test_busy_lock_prepull_failure_fails_without_receipt(tmp_path):
+    """#147: 预拉取失败必须用独立退出码 8,不能与 rc=1(探针门失败/已回滚)混淆。
+
+    所有锁都没拿就退出了,容器一行没动;workflow 据此报「拉取失败,未改动容器」
+    而不是「已按探针门自动回滚」。
+    """
     mock_dir = tmp_path / "bin"
     mock_dir.mkdir()
     env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
@@ -1837,7 +1842,8 @@ def test_busy_lock_prepull_failure_fails_without_receipt(tmp_path):
 
     result = _run(env)
 
-    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.returncode == 8, result.stdout + result.stderr
+    assert "未改动容器" in result.stdout
     assert not (Path(env["STATE_DIR"]) / "last_deploy_result.json").exists()
     assert "compose up" not in Path(env["DOCKER_LOG"]).read_text()
 

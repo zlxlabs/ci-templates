@@ -342,13 +342,18 @@ jobs:
           # 退出码语义(决定能不能重试):
           #   0   = 部署健康且镜像对账通过
           #   255 = SSH/scp 传输层失败(Connection reset / timeout)→ 瞬时,安全重试
-          #   1   = 探针失败、已回滚,且回滚后同预算探针已验证旧版本在应答
+          #   1   = 远端脚本主动失败。具体是哪一种以回执 outcome 为谁(#147):
+          #         rolled_back=探针失败、已回滚并验证旧版本在应答;
+          #         deploy_failed=部署/记录锤点失败、未执行回滚;
+          #         无回执=BUSY_LOCK_TIMEOUT 非法、拿锁失败这类早退,生产未改。
           #         → 真实坏部署,绝不重试(否则重拉/重部/重滚 3 遍,搅乱生产)
           #   4   = 新版本不健康,但无法证明生产停在健康版本 → 立即上机,绝不重试
           #   5   = 探针已过、last_good 已推进,但对账失败(镜像身份未证明)
           #         → 不自动回滚,绝不重试,必须上机核对
           #   3   = deferred:busy-lock 门禁(opt-in)超时未等到,服务忙,旧容器保留
           #         → 不是故障,不重试;写 deferred=true 分流去黄卡,等空闲手动 re-run
+          #   8   = 忙锁门禁的预拉取失败,容器一行没动 → 不重试;
+          #         修 registry 可达性/凭据后重跑。与 1 分开,免误报「已回滚」
           # scp 只是拷个脚本文件(无副作用),失败一律归到 255 当瞬时重试;
           # ssh 透传远端脚本的退出码,1 与 255 在此被区分对待。
           # 远端脚本路径必须每次 run 唯一:GitHub concurrency 是 repo 级隔离,不跨仓库
@@ -434,10 +439,14 @@ jobs:
               return 0
             fi
             image_source="unknown"
+            deploy_outcome=""
             while IFS= read -r line; do
               [[ -n "$line" ]] || continue
               case "$line" in
                 image_source=*) image_source="${line#image_source=}" ;;
+                # #147:退出码只说明"失败了",到底是已回滚还是压根没开始,只有回执的
+                # outcome 说得清。这里保留一份给退出码分流用(写 GITHUB_OUTPUT 不改变它)。
+                outcome=*) deploy_outcome="${line#outcome=}" ;;
               esac
               echo "$line" >> "$GITHUB_OUTPUT" || echo "::warning::failed to write deploy result output"
             done <<< "$parsed"
@@ -460,6 +469,7 @@ jobs:
           deploy_once() {
             intent_status=""
             converge_status=""
+            deploy_outcome=""
             ssh $SSH_OPTS "${SSH_USER}@${DEPLOY_HOST}" "mkdir -m 0700 -p -- '${REMOTE_DIR}'" || return 255
             scp $SSH_OPTS "$DEPLOY_SCRIPT" "$RUNNER_TEMP/ci-templates/scripts/seed_baseline.sh" \
               "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_DIR}/" || return 255
@@ -601,9 +611,28 @@ jobs:
               echo "::error::image reconcile assertion failed (rc=5); deployment may have succeeded, but production image identity is not proven"
               exit 5
             fi
+            if [ "$rc" -eq 8 ]; then
+              # 忙锁门禁的预拉取失败:所有锁之外就退出了,除了多拉一次镜像之外
+              # 一行都没动生产。必须与 rc=1 分开报,否则会误报「已回滚」(#147)。
+              echo "::error::deploy failed (rc=8); 镜像拉取失败,未改动容器 — 检查 registry 可达性与凭据后重跑"
+              exit 8
+            fi
             if [ "$rc" -ne 255 ]; then
-              # 脚本主动失败(已回滚)—— 真实问题,立即上报,不重试
-              echo "::error::deploy failed (rc=${rc}); host 已按探针门自动回滚,不重试"
+              # 脚本主动失败 —— 真实问题,立即上报,不重试。失败的具体形态以远端回执
+              # 的 outcome 为准(#147):rc=1 既可能是探针门失败已回滚,也可能是首次部署
+              # 压根没有回滚目标,或脚本在写回执前就早退(配置非法/拿不到锁)——
+              # 一律说「已按探针门自动回滚」是假话,会把排障引到错的方向。
+              case "${deploy_outcome:-}" in
+                rolled_back)
+                  echo "::error::deploy failed (rc=${rc}); host 已按探针门自动回滚,不重试"
+                  ;;
+                deploy_failed)
+                  echo "::error::deploy failed (rc=${rc}); 部署失败,未执行回滚 — 上机确认生产状态后再重跑"
+                  ;;
+                *)
+                  echo "::error::deploy failed (rc=${rc}); 部署未开始,生产未改(远端脚本在写回执前早退) — 修正后重跑"
+                  ;;
+              esac
               exit "$rc"
             fi
             had_transport_failure=1

@@ -2,7 +2,9 @@
 # SSH-side deploy internals for the ci-templates reusable workflow (T4).
 # Inputs come from the environment so build-deploy.yml can export them and
 # tests can inject DOCKER_BIN / CURL_BIN. Exit codes: 0 healthy, 1 probe
-# failed (rolled back), 3 deferred, 4 rollback not proven, 5 reconcile failed.
+# failed / forward deploy failed (see the result receipt's outcome), 3 deferred,
+# 4 rollback not proven, 5 reconcile failed, 6 admission superseded,
+# 7 admission write failed, 8 busy-lock pre-pull failed (nothing touched).
 set -euo pipefail
 
 # --- required inputs ---------------------------------------------------------
@@ -868,7 +870,13 @@ if [ -n "$BUSY_LOCK_FILE" ]; then
     exit 1
   fi
   # pre-pull outside all locks: shrinks the admission-closed window to seconds
-  pull_image "${ACR_IMAGE}:${GIT_SHA}"
+  # 这一步失败时一行容器都没动。不能交给 set -e 让它以 rc=1 退出——
+  # 1 的语义是「探针门失败/部署失败」,workflow 会据此把一次"根本没开始"的部署
+  # 报成"已回滚"。所以显式用 8 退出,并把话说明白(#147)。
+  if ! pull_image "${ACR_IMAGE}:${GIT_SHA}"; then
+    log "pre-pull of ${ACR_IMAGE}:${GIT_SHA} failed before any lock was taken; 拉取失败,未改动容器"
+    exit 8
+  fi
   if [ ! -e "$BUSY_LOCK_FILE" ]; then
     log "WARN: busy lock file ${BUSY_LOCK_FILE} missing — service side may not hold locks yet; creating it, proceeding WITHOUT drain protection"
     mkdir -p "$(dirname "$BUSY_LOCK_FILE")"
