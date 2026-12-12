@@ -8,14 +8,18 @@ stdout 是"远端脚本 → workflow → 公开 Actions 日志"的序列化边�
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from test_deferred_deploy_workflow import (
     _deploy_env,
     _seed_ci_templates_scripts,
     _write_transport_fakes,
 )
+from test_deferred_deploy_workflow import _transport_records
 from test_workflow_contract import _load, _step_by_id
 
 
@@ -129,3 +133,97 @@ def test_workflow_reports_prepull_failure_as_untouched_production(tmp_path):
     assert completed.returncode == 8, out
     assert "已回滚" not in out, out
     assert "拉取失败" in out, out
+
+
+# --- #146: 延期部署的 converges 活性不能只看 timer ---------------------------
+
+CONVERGE_TIMER = "d3-converge.timer"
+CONVERGE_SERVICE = "d3-converge.service"
+
+
+def _write_systemctl_fake(mock_dir: Path) -> None:
+    log = mock_dir / "systemctl.log"
+    (mock_dir / "systemctl").write_text(
+        f"""#!/bin/bash
+printf '%s\\n' "$*" >> "{log}"
+case "$1" in
+  is-active) exit "${{TIMER_RC:-0}}" ;;
+  show) printf '%s\\n' "${{SERVICE_RESULT:-success}}"; exit 0 ;;
+esac
+exit 1
+"""
+    )
+    (mock_dir / "systemctl").chmod(0o755)
+
+
+def _converge_fragment(tmp_path: Path) -> str:
+    """从 deploy step 真实发出的 ssh 命令字节里切出 converge 判定片段。"""
+    completed = _run_deploy_step(
+        tmp_path,
+        {
+            "DEFERRED_DEPLOY": "true",
+            "FEISHU_CI_WEBHOOK": "",
+            "NOTIFY_ON_SUCCESS": "false",
+            "D3_REPO": "zlxlabs/ci-templates",
+            "D3_RUN_URL": "https://example.test/run/1",
+            "MOCK_REMOTE_OUTPUT": "[deploy][evidence] converge: inactive",
+            "MOCK_REMOTE_RC": "3",
+        },
+    )
+    assert completed.returncode == 3, _combined(completed)
+    commands = [
+        argv.splitlines()[-1]
+        for argv, _ in _transport_records(tmp_path, "ssh")
+        if "systemctl" in argv
+    ]
+    assert len(commands) == 1, commands
+    command = commands[0]
+    start = command.index(f"if systemctl")
+    end = command.index("rm -rf --", start)
+    return command[start:end].rstrip().rstrip(";")
+
+
+def _run_converge_fragment(tmp_path: Path, fragment: str, **env_extra) -> tuple[str, str]:
+    mock_dir = tmp_path / "systemctl-bin"
+    mock_dir.mkdir()
+    _write_systemctl_fake(mock_dir)
+    env = os.environ | {"PATH": f"{mock_dir}:{os.environ['PATH']}"} | env_extra
+    completed = subprocess.run(
+        ["bash", "-c", fragment], text=True, capture_output=True, env=env, check=False
+    )
+    out = _combined(completed)
+    assert completed.returncode == 0, out
+    return out.strip(), (mock_dir / "systemctl.log").read_text()
+
+
+@pytest.mark.parametrize(
+    ("timer_rc", "service_result", "expected", "consults_service"),
+    [
+        ("0", "success", "[deploy][evidence] converge: active", True),
+        ("0", "failed", "[deploy][evidence] converge: inactive", True),
+        ("1", "success", "[deploy][evidence] converge: inactive", False),
+    ],
+    ids=["timer-and-service-ok", "timer-ok-service-failed", "timer-inactive"],
+)
+def test_converge_is_active_only_when_timer_and_service_both_prove_it(
+    tmp_path, timer_rc, service_result, expected, consults_service
+):
+    """timer 只是"会不会被拉起";service 的 Result 才是"上一轮收敛成没成"。
+
+    只看 timer 会漏掉"timer 在转,但每轮收敛都失败"的现场,把延期部署报成
+    "会自动收敛,不用管",这正是 #146。
+    """
+    fragment = _converge_fragment(tmp_path)
+    out, systemctl_log = _run_converge_fragment(
+        tmp_path, fragment, TIMER_RC=timer_rc, SERVICE_RESULT=service_result
+    )
+
+    assert out == expected, out
+    assert CONVERGE_TIMER in systemctl_log
+    # timer 没在转时没必要再问 service(&& 短路);timer 在转就必须真的去查
+    # Result —— 这是"只看 timer"的实现做不到的那一步。
+    show_call = f"show {CONVERGE_SERVICE} -p Result --value"
+    if consults_service:
+        assert show_call in systemctl_log, systemctl_log
+    else:
+        assert show_call not in systemctl_log, systemctl_log
