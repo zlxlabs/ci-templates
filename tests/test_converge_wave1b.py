@@ -8,6 +8,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from test_converge import (
     CONVERGE_SH,
     FEISHU_WEBHOOK,
@@ -15,6 +17,7 @@ from test_converge import (
     _base_env,
     _curl_argv,
     _event_kinds,
+    _event_rows,
     _install_fake_script,
     _intent_path,
     _load_intent,
@@ -136,18 +139,94 @@ def test_rc1_still_alerts_p1_claiming_rollback(tmp_path):
     assert "P0" not in argv
 
 
-def test_nonzero_rc_does_not_cover_abandoned(tmp_path):
-    for rc in (1, 4, 5):
-        sub = tmp_path / f"rc{rc}"
-        sub.mkdir()
-        env = _base_env(sub)
-        write_intent(env)
+@pytest.mark.parametrize("rc", [1, 4, 5, 6, 127])
+def test_nonzero_rc_does_not_cover_abandoned(tmp_path, rc):
+    """Non-zero replay never overwrites abandoned, always logs failed-ignored, and still alerts except rc=6."""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    _abandon_during_replay(env, rc)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _load_intent(env)["status"] == "abandoned"
+    rows = _event_rows(env)
+    attempt_idx = [row["event"] for row in rows].index("attempt")
+    tail = rows[attempt_idx + 1 :]
+    assert len(tail) == 1, rows
+    assert tail[0]["event"] == "failed-ignored"
+    assert tail[0]["rc"] == rc
+    assert tail[0]["status"] == "abandoned"
+    argv = _curl_argv(env)
+    if rc == 6:
+        assert argv.strip() == ""
+    elif rc in (4, 5):
+        assert "P0" in argv
+        assert "P1" not in argv
+        assert "已自动回滚" not in argv
+        assert "意图状态已被人工改为 abandoned，未覆盖" in argv
+    else:
+        assert "P1" in argv
+        assert "P0" not in argv
+        assert "意图状态已被人工改为 abandoned，未覆盖" in argv
+
+
+@pytest.mark.parametrize(
+    "rc,replay_status,expect_status,expect_event,expect_severity",
+    [
+        (0, "running", "deployed", "deployed", None),
+        (0, "abandoned", "deployed", "deployed", None),
+        (1, "running", "failed", "failed", "P1"),
+        (1, "abandoned", "abandoned", "failed-ignored", "P1"),
+        (3, "running", "pending", "deferred", None),
+        (3, "abandoned", "abandoned", "deferred-ignored", None),
+        (4, "running", "failed", "failed", "P0"),
+        (4, "abandoned", "abandoned", "failed-ignored", "P0"),
+        (5, "running", "failed", "failed", "P0"),
+        (5, "abandoned", "abandoned", "failed-ignored", "P0"),
+        (6, "running", "failed", "failed", "P1"),
+        (6, "abandoned", "abandoned", "failed-ignored", None),
+        (7, "running", "failed", "failed", "P1"),
+        (7, "abandoned", "abandoned", "failed-ignored", "P1"),
+        (127, "running", "failed", "failed", "P1"),
+        (127, "abandoned", "abandoned", "failed-ignored", "P1"),
+    ],
+)
+def test_post_replay_outcome_matrix(
+    tmp_path, rc, replay_status, expect_status, expect_event, expect_severity
+):
+    """Matrix locking status ownership, single terminal event, and severity mapping."""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    if replay_status == "abandoned":
         _abandon_during_replay(env, rc)
-        res = _run_converge(env)
-        assert res.returncode == 0, res.stdout + res.stderr
-        assert _load_intent(env)["status"] == "abandoned"
-        assert "failed" not in _event_kinds(env)
-        assert _curl_argv(env).strip() == ""
+    else:
+        _install_fake_script(env, rc=rc)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _load_intent(env)["status"] == expect_status
+
+    rows = _event_rows(env)
+    attempt_idx = [row["event"] for row in rows].index("attempt")
+    tail = rows[attempt_idx + 1 :]
+    assert len(tail) == 1, rows
+    assert tail[0]["event"] == expect_event
+    assert tail[0]["rc"] == rc
+    if expect_event.endswith("-ignored"):
+        assert tail[0]["status"] == replay_status
+
+    argv = _curl_argv(env)
+    if expect_severity is None:
+        assert argv.strip() == ""
+    else:
+        assert expect_severity in argv
+        assert "http://" not in argv and "https://" not in argv
+        if expect_severity == "P0":
+            assert "P1" not in argv
+            assert "已自动回滚" not in argv
+            assert ("回滚未证" if rc == 4 else "镜像身份未证") in argv
+        else:
+            assert "P0" not in argv
+        if replay_status == "abandoned":
+            assert f"意图状态已被人工改为 {replay_status}，未覆盖" in argv
 
 
 def test_curl_argv_hides_url_and_api_error_skips_alert_stamp(tmp_path):

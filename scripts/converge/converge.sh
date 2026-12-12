@@ -268,7 +268,7 @@ notify() {
   esac
 
   set +e
-  python3 - "$kind" "$resp_file" <<'PY'
+  python3 -I - "$kind" "$resp_file" <<'PY'
 import json, sys
 kind, path = sys.argv[1], sys.argv[2]
 
@@ -485,92 +485,122 @@ process_intent() {
     return 0
   fi
 
+  # 重放后处理不变式清单（1–9，逐条对应锁定测试）：
+  # 1. 状态所有权：仅在 run/attempt 相同且 status==running 时写终态；唯一例外 rc=0 → deployed。（test_nonzero_rc_does_not_cover_abandoned, test_post_replay_outcome_matrix）
+  # 2. 告警不依赖 status：rc∈{4,5} 任何 status 都发 P0 且不出现「已自动回滚」，非 running 记 failed-ignored 并注明未覆盖。（test_rc4_and_rc5_alert_p0_without_claiming_rollback, test_post_replay_outcome_matrix）
+  # 3. 没有静默分支：每个 rc 重放后在 attempt 之后恰好追加 1 条终局事件。（test_post_replay_outcome_matrix）
+  # 4. 严重度映射：rc=4/5 → P0；rc=6 仅 running 沿用既有 P1、非 running 不告警；其余非 0 非 3 → P1；rc=3 不立即告警。（test_post_replay_outcome_matrix, test_replay_rc6_for_same_running_intent_becomes_failed_p1）
+  # 5. 业务码 0 才落戳：只有企微 errcode / 飞书 code(StatusCode) 为整数 0 才写 last_alert_at。（test_curl_argv_hides_url_and_api_error_skips_alert_stamp, test_zero_business_code_stamps_last_alert）
+  # 6. URL 隐蔽传参：webhook URL 仅经 curl --config - stdin 传递，不出现在 argv/stdout/stderr。（test_curl_argv_hides_url_and_api_error_skips_alert_stamp, test_curl_config_escapes_quote_and_rejects_newline）
+  # 7. stem 与 locale 无关：sanitize_deploy_dir 在 LC_ALL=C 下按字节计算 stem。（test_non_ascii_stem_matches_under_utf8_and_env_i_replay）
+  # 8. 私钥必填：set-fleet-secrets.sh 第二参数必填，测试仅按平台跳过、不按 euid 跳过。（test_missing_key_arg_ignores_default_private_key, test_unreadable_key_exits_before_gh）
+  # 9. 首次安装父目录属主：文档先用 install -d -o "$ssh_user" -g "$ssh_user" -m 700 逐级建父目录。（test_install_docs_create_owned_private_parents_before_binary, test_install_d_mode_is_inherited_only_when_each_parent_is_named）
+  local current_status next_status overwrite_non_running event_running event_ignored
+  local alert_severity alert_title alert_body alert_when_ignored
+
+  current_status="$(json_get "$json" status)"
+  overwrite_non_running="false"
+  alert_severity=""
+  alert_title=""
+  alert_body=""
+  alert_when_ignored="false"
+
   case "$rc" in
     0)
-      set_status "$file" deployed "$now"
-      append_event "$(printf '{"event":"deployed","run_number":%s,"run_attempt":%s,"rc":0,"at":%s}' \
-        "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-      release_intents_lock
+      # Intentional exception to "do not overwrite operator status": rc=0 proves
+      # production is already running the new release, so deployed records ground truth.
+      next_status="deployed"
+      overwrite_non_running="true"
+      event_running="deployed"
+      event_ignored="deployed"
       if [ "$notify_on_success" = true ]; then
-        notify info \
-          "部署意图已上线" \
-          "run #${snapshot_run} 的部署意图已由主机自动上线，探针+对账通过。repo=${repo} sha=${git_sha}" \
-          "$webhook" || true
-      fi
-      ;;
-    6)
-      if [ "$(json_get "$json" status)" = "running" ]; then
-        set_status "$file" failed "$now"
-        append_event "$(printf '{\"event\":\"failed\",\"run_number\":%s,\"run_attempt\":%s,\"rc\":6,\"at\":%s}' "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-        release_intents_lock
-        notify P1 "自动部署失败" "自动部署失败（rc=6，部署脚本明确失败），不再自动重试，需人工处置。repo=${repo} run=#${snapshot_run} sha=${git_sha}" "$webhook" || true
-      else
-        release_intents_lock
+        alert_severity="info"
+        alert_title="部署意图已上线"
+        alert_body="run #${snapshot_run} 的部署意图已由主机自动上线，探针+对账通过。"
+        alert_when_ignored="true"
       fi
       ;;
     3)
-      # Same rule as rc=6: the replay released intents.lock before waiting on
-      # the busy lock, so an operator may have written abandoned in that
-      # window. Only a still-running record goes back to pending (#138).
-      if [ "$(json_get "$json" status)" = "running" ]; then
-        set_status "$file" pending "$now"
-        append_event "$(printf '{"event":"deferred","run_number":%s,"run_attempt":%s,"rc":3,"at":%s}' \
-          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-        json="$(read_intent "$file")"
-        release_intents_lock
-        maybe_stale_alert "$file" "$json" "$webhook"
-      else
-        append_event "$(printf '{"event":"deferred-ignored","run_number":%s,"run_attempt":%s,"rc":3,"status":%s,"at":%s}' \
-          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$(json_get "$json" status)")" "$(json_quote "$now")")"
-        release_intents_lock
-      fi
+      # Replay released intents.lock before waiting on busy lock; an operator
+      # may have marked abandoned in that window (#138).
+      next_status="pending"
+      event_running="deferred"
+      event_ignored="deferred-ignored"
       ;;
     4)
       # rc=4: rollback health unproven or rollback skipped. Not "already rolled back".
-      if [ "$(json_get "$json" status)" = "running" ]; then
-        set_status "$file" failed "$now"
-        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":4,"at":%s}' \
-          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-        release_intents_lock
-        notify P0 \
-          "自动部署异常（回滚未证）" \
-          "rc=4：回滚健康未证，或按策略跳过回滚。生产状态未证明，需立即人工核查。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
-          "$webhook" || true
-      else
-        release_intents_lock
-      fi
+      next_status="failed"
+      event_running="failed"
+      event_ignored="failed-ignored"
+      alert_severity="P0"
+      alert_title="自动部署异常（回滚未证）"
+      alert_body="rc=4：回滚健康未证，或按策略跳过回滚。生产状态未证明，需立即人工核查。"
+      alert_when_ignored="true"
       ;;
     5)
       # rc=5: new version probe passed, running image identity did not.
-      if [ "$(json_get "$json" status)" = "running" ]; then
-        set_status "$file" failed "$now"
-        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":5,"at":%s}' \
-          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-        release_intents_lock
-        notify P0 \
-          "自动部署异常（镜像身份未证）" \
-          "rc=5：新版本探针已过，但运行中镜像身份对账失败。需立即人工核查。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
-          "$webhook" || true
-      else
-        release_intents_lock
-      fi
+      next_status="failed"
+      event_running="failed"
+      event_ignored="failed-ignored"
+      alert_severity="P0"
+      alert_title="自动部署异常（镜像身份未证）"
+      alert_body="rc=5：新版本探针已过，但运行中镜像身份对账失败。需立即人工核查。"
+      alert_when_ignored="true"
+      ;;
+    6)
+      # rc=6 with status!=running is admission rejection (production untouched);
+      # rc=6 with status==running keeps existing P1 behavior (out of scope to rewrite).
+      next_status="failed"
+      event_running="failed"
+      event_ignored="failed-ignored"
+      alert_severity="P1"
+      alert_title="自动部署失败"
+      alert_body="自动部署失败（rc=6，部署脚本明确失败），不再自动重试，需人工处置。"
+      alert_when_ignored="false"
       ;;
     *)
-      # #138: operator may have marked this run non-running during replay.
-      if [ "$(json_get "$json" status)" = "running" ]; then
-        set_status "$file" failed "$now"
-        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":%s,"at":%s}' \
-          "$snapshot_run" "$snapshot_attempt" "$rc" "$(json_quote "$now")")"
-        release_intents_lock
-        notify P1 \
-          "自动部署失败" \
-          "自动部署失败（rc=${rc}，已自动回滚/已停止），不再自动重试，需人工处置。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
-          "$webhook" || true
-      else
-        release_intents_lock
-      fi
+      next_status="failed"
+      event_running="failed"
+      event_ignored="failed-ignored"
+      alert_severity="P1"
+      alert_title="自动部署失败"
+      alert_body="自动部署失败（rc=${rc}，已自动回滚/已停止），不再自动重试，需人工处置。"
+      alert_when_ignored="true"
       ;;
   esac
+
+  if [ "$current_status" = "running" ] || [ "$overwrite_non_running" = "true" ]; then
+    set_status "$file" "$next_status" "$now"
+    append_event "$(printf '{"event":%s,"run_number":%s,"run_attempt":%s,"rc":%s,"at":%s}' \
+      "$(json_quote "$event_running")" "$snapshot_run" "$snapshot_attempt" "$rc" "$(json_quote "$now")")"
+    if [ "$rc" = "3" ]; then
+      json="$(read_intent "$file")"
+    fi
+    release_intents_lock
+    if [ "$rc" = "3" ]; then
+      maybe_stale_alert "$file" "$json" "$webhook"
+    elif [ -n "$alert_severity" ]; then
+      if [ "$rc" = "0" ]; then
+        notify "$alert_severity" "$alert_title" \
+          "${alert_body}repo=${repo} sha=${git_sha}" \
+          "$webhook" || true
+      else
+        notify "$alert_severity" "$alert_title" \
+          "${alert_body}repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
+          "$webhook" || true
+      fi
+    fi
+  else
+    append_event "$(printf '{"event":%s,"run_number":%s,"run_attempt":%s,"rc":%s,"status":%s,"at":%s}' \
+      "$(json_quote "$event_ignored")" "$snapshot_run" "$snapshot_attempt" "$rc" \
+      "$(json_quote "$current_status")" "$(json_quote "$now")")"
+    release_intents_lock
+    if [ -n "$alert_severity" ] && [ "$alert_when_ignored" = "true" ]; then
+      notify "$alert_severity" "$alert_title" \
+        "${alert_body}意图状态已被人工改为 ${current_status}，未覆盖。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
+        "$webhook" || true
+    fi
+  fi
 }
 
 mkdir -p "$INTENTS_DIR" "$SCRIPTS_DIR"

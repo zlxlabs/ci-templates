@@ -358,6 +358,10 @@ def test_explicit_dedicated_key_bytes_are_stored(tmp_path, sentinel_dotenv):
     assert "id_ed25519" not in result.stdout
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="capability drop helper is Linux-only",
+)
 def test_unreadable_key_exits_before_gh(tmp_path, sentinel_dotenv):
     result, calls, inf_calls = _invoke(
         tmp_path,
