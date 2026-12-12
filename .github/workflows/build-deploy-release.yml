@@ -74,7 +74,7 @@ on:
         default: "5"
         type: string
       oneshot_services:
-        description: "Space-separated compose service names treated as one-shot/migration services. Affects BOTH rollback (these services are not restarted with the previous image) AND post-deploy image reconciliation (these services are excluded from the running-container sample, so a declared image referenced only by them skips the running check). Listing a long-running service here silently relaxes the reconcile assertion for its image; declaring every compose service makes reconciliation refuse outright."
+        description: "Space-separated compose service names treated as one-shot/migration services. Affects BOTH rollback (these services are not restarted with the previous image) AND post-deploy image reconciliation (these services are excluded from the running-container sample, so a declared image referenced only by them skips the running check). Listing a long-running service here silently relaxes the reconcile assertion for its image; declaring every compose service makes reconciliation refuse outright. Services listed here are also excluded from the same-SHA skip-forward running-container check."
         required: false
         default: ""
         type: string
@@ -87,7 +87,7 @@ on:
         default: "v2"
         type: string
       local_registry:
-        description: "Local-network registry mirror host:port (e.g. a tailnet MagicDNS name:5001), used as the primary push/pull target for this deploy; ACR remains the offsite archive + fallback. Default (empty): runner=self falls back to the org/repo Variable LOCAL_REGISTRY (whole fleet enables the local registry with zero per-repo config); runner=hosted keeps it disabled (GitHub-hosted runners cannot reach the internal registry). An explicit non-empty value wins over the Variable; pass 'off' or 'none' to explicitly disable it for a single caller."
+        description: "Local-network registry mirror host:port (e.g. a tailnet MagicDNS name:5001). On this release lane it is a build-cache and image-copy target only; the remote deploy always pulls from ACR and this value is not forwarded. Default (empty): runner=self falls back to the org/repo Variable LOCAL_REGISTRY (whole fleet enables the build-side copy with zero per-repo config); runner=hosted keeps it disabled (GitHub-hosted runners cannot reach the internal registry). An explicit non-empty value wins over the Variable; pass 'off' or 'none' to explicitly disable it for a single caller."
         required: false
         default: ""
         type: string
@@ -194,9 +194,10 @@ jobs:
             "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin
 
       # 2026-12-03 (gate-hub#2837): self 模式默认继承组织/仓库级 Variable
-      # LOCAL_REGISTRY —— 全组织零配置启用内网 :buildcache 与内网拉取,
-      # 不必逐仓手动配置。hosted 模式保持关闭(GitHub-hosted runner 够不到内网
-      # registry);显式 input 优先;传 off/none 是显式禁用的逃生口。
+      # LOCAL_REGISTRY。release lane 只把它用于构建缓存和镜像副本（#153）：
+      # remote_cmd 不传 LOCAL_REGISTRY，目标机始终从 ACR 拉取。hosted 模式
+      # 保持关闭(GitHub-hosted runner 够不到内网 registry);显式 input 优先;
+      # 传 off/none 是显式禁用的逃生口。
       # 解析写在 bash 里而不是 Actions 表达式:`A && '' || B` 这类三元在 Actions
       # 里把空串当 falsy,分不清「显式空」与「回退到 var」,正是本步骤要区分的。
       - name: Resolve local registry (self falls back to vars.LOCAL_REGISTRY)
@@ -402,7 +403,8 @@ jobs:
               release_files_tar_path="$remote_files_tar"
             fi
             # printf %q makes every input one shell word; no JSON or raw input
-            # is ever concatenated into the remote command.
+            # is ever concatenated into the remote command. LOCAL_REGISTRY is
+            # absent on purpose (#153): the host pulls from ACR only.
             printf -v remote_cmd 'ACR_REGISTRY=%q ACR_NAMESPACE=%q D3_RELEASE_TAG=%q DEPLOY_DIR=%q HOST_LOCK=%q BUSY_LOCK_FILE=%q BUSY_LOCK_TIMEOUT=%q HEALTHCHECK_RETRIES=%q HEALTHCHECK_INTERVAL=%q HEALTHCHECK_WARMUP=%q ONESHOT_SERVICES=%q RELEASE_MANIFEST=%q RELEASE_TEMP_SCRIPT=%q RELEASE_FILES_LIB=%q RELEASE_FILES_TAR=%q bash %q' \
               "$ACR_REGISTRY" "$ACR_NAMESPACE" "$D3_RELEASE_TAG" "$DEPLOY_DIR" \
               "$HOST_LOCK" "$BUSY_LOCK_FILE" "$BUSY_LOCK_TIMEOUT" \

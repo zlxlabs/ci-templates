@@ -11,6 +11,10 @@ release_files_init() {
   REPLACED_FILE_PATHS=()
   CURRENT_FILE_STAGE_FAILED=0
   ROLLBACK_CONFIG_FAILED=0
+  # Survives load_manifest wiping FILE_PATHS, so the rollback guard can still
+  # see exactly which paths this invocation already replaced (#139).
+  FILES_INSTALLED=0
+  INSTALLED_FILE_PATHS=()
   declare -gA SEEN_FILE_PATHS=()
 }
 
@@ -72,7 +76,7 @@ compose_with_managed_file() {
 # (ci-templates#113 gate: correctness.stale-image-repository).
 rendered_service_image() {
   local config_json="$1" service="$2"
-  RENDERED_SERVICE="$service" python3 -c '
+  RENDERED_SERVICE="$service" python3 -I -c '
 import json, os, sys
 payload = json.load(sys.stdin)
 image = payload["services"][os.environ["RENDERED_SERVICE"]]["image"]
@@ -234,6 +238,8 @@ install_release_files() {
       return 1
     }
     MUTATED=1
+    FILES_INSTALLED=1
+    INSTALLED_FILE_PATHS+=("$relpath")
     echo "[release][config-install] path=$relpath result=replaced"
     if ! is_compose_file_path "$relpath"; then REPLACED_FILE_PATHS+=("$relpath"); fi
   done
@@ -305,7 +311,7 @@ compose_release() {
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   compose_args+=(--env-file "$ENV_FILE")
   local rendered_images config_rc=0 image_ref found_any line
-  rendered_images="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --images 2>&1)" || config_rc=$?
+  rendered_images="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --images)" || config_rc=$?
   if (( config_rc != 0 )); then
     log "compose config --images failed; compose up will not run" >&2
     return 1
@@ -330,8 +336,9 @@ compose_release() {
   done
   check_pending || return 130
   if [[ "$ROLLBACK_MODE" -eq 0 ]]; then validate_oneshot_services "$tag" || return 1; fi
-  local rollback_services=() _svc_list="" _list_rc=0
-  if [[ "$ROLLBACK_MODE" -eq 1 && -n "$ONESHOT_SERVICES" ]]; then
+  local rollback_services=() _svc_list="" _list_rc=0 recovery="${SAME_SHA_RECOVERY:-0}"
+  if [[ ( "$ROLLBACK_MODE" -eq 1 || "$recovery" -eq 1 ) && -n "$ONESHOT_SERVICES" ]]; then
+    (( recovery == 1 )) && log "same-SHA recovery redeploy excludes oneshot services: ${ONESHOT_SERVICES}"
     _svc_list="$(rollback_compose_services "$tag")" || _list_rc=$?
     (( _list_rc == 0 )) || return 1
     readarray -t rollback_services <<< "$_svc_list"
@@ -479,9 +486,174 @@ release_files_deploy_current() {
   deploy_group "$D3_RELEASE_TAG" "$RELEASE_MANIFEST" "$CURRENT_STAGED"
 }
 
+# last_good_release is a past success. Skip only when every long-running
+# service has exactly its desired running replicas, each on the rendered
+# image id. Exited containers and a matching tag string do not count.
+# 0 = match, 1 = mismatch (redeploy), 124 = docker timeout (never redeploy).
+release_running_images_match() {
+  local tag="$D3_RELEASE_TAG" compose_args=(compose) services_output="" config_json=""
+  local config_rc=0 model_rc=0 parse_rc=0 ps_rc=0 inspect_rc=0 running_count=0 stale_ref=0
+  local svc rendered svc_expected_id cid cid_image_id cids_output="" ref expected_id i repo_part
+  local class_svc class_image class_rep model_output="" ps_svc ps_img
+  local -A oneshot_svc=() expected_id_by_ref=() rendered_by_svc=() desired=() seen_in_ps=()
+  local non_oneshot=()
+  compose_with_managed_file compose_args
+  if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
+  if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
+  services_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --services)" || config_rc=$?
+  (( config_rc == 124 )) && return 124
+  if (( config_rc != 0 )); then
+    log "same-SHA running-image check could not list services; redeploying" >&2
+    return 1
+  fi
+  for svc in $ONESHOT_SERVICES; do [[ -n "$svc" ]] && oneshot_svc["$svc"]=1; done
+  while IFS= read -r svc; do
+    [[ -n "$svc" && -z "${oneshot_svc[$svc]+x}" ]] && non_oneshot+=("$svc")
+  done <<< "$services_output"
+  if [[ "${#non_oneshot[@]}" -eq 0 ]]; then
+    log "same-SHA running-image check has no long-running service; redeploying" >&2
+    return 1
+  fi
+  for ((i = 0; i < ${#IMAGE_NAMES[@]}; i++)); do
+    ref="${IMAGE_REFS[$i]}:${tag}"
+    expected_id=""
+    inspect_rc=0
+    expected_id="$(reconcile_docker image inspect "$ref" --format '{{.Id}}')" || inspect_rc=$?
+    (( inspect_rc == 124 )) && return 124
+    if (( inspect_rc != 0 )) || [[ -z "$expected_id" ]]; then
+      log "same-SHA running-image check could not inspect ${ref}; redeploying" >&2
+      return 1
+    fi
+    expected_id_by_ref["${IMAGE_NAMES[$i]}:${tag}"]="$expected_id"
+    expected_id_by_ref["$ref"]="$expected_id"
+  done
+  config_json="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --format json)" || model_rc=$?
+  (( model_rc == 124 )) && return 124
+  if (( model_rc != 0 )); then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
+  model_output="$(SERVICES="$(printf '%s\n' "${non_oneshot[@]}")" python3 -I -c '
+import json, os, sys
+def replicas(obj):
+    if (obj.get("deploy") or {}).get("mode") == "global":
+        sys.exit(1)
+    scale, dep = obj.get("scale"), (obj.get("deploy") or {}).get("replicas")
+    for value in (scale, dep):
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            sys.exit(1)
+    if scale is not None and dep is not None and scale != dep:
+        sys.exit(1)
+    return scale if scale is not None else (dep if dep is not None else 1)
+payload = json.load(sys.stdin)
+for svc in filter(None, os.environ["SERVICES"].split("\n")):
+    obj = payload["services"][svc]
+    image = obj.get("image")
+    if not isinstance(image, str) or not image:
+        sys.exit(1)
+    sys.stdout.write(f"{svc}\t{image}\t{replicas(obj)}\n")
+' <<<"$config_json")" || parse_rc=$?
+  if (( parse_rc != 0 )) || [[ -z "$model_output" ]]; then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r class_svc class_image class_rep; do
+    [[ -n "$class_svc" ]] || continue
+    rendered_by_svc["$class_svc"]="$class_image"
+    desired["$class_svc"]="$class_rep"
+  done <<< "$model_output"
+  if [[ "${#rendered_by_svc[@]}" -ne "${#non_oneshot[@]}" ]]; then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
+  ps_rc=0
+  cids_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" ps -a --format '{{.Service}}\t{{.Image}}')" || ps_rc=$?
+  (( ps_rc == 124 )) && return 124
+  if (( ps_rc != 0 )); then
+    log "same-SHA running-image check could not list compose service images; redeploying" >&2
+    return 1
+  fi
+  # ps -a prints one row per container. Every row of a service that must run has
+  # to name the rendered reference; orphan and desired=0 services are ignored.
+  while IFS=$'\t' read -r ps_svc ps_img; do
+    [[ -n "$ps_svc" && -n "$ps_img" ]] || continue
+    [[ -n "${rendered_by_svc[$ps_svc]+x}" ]] || continue
+    (( desired[$ps_svc] > 0 )) || continue
+    seen_in_ps["$ps_svc"]=1
+    if [[ "$ps_img" != "${rendered_by_svc[$ps_svc]}" ]]; then
+      log "same-SHA service ${ps_svc} live image reference ${ps_img} != rendered ${rendered_by_svc[$ps_svc]}; redeploying" >&2
+      return 1
+    fi
+  done <<< "$cids_output"
+  for svc in "${non_oneshot[@]}"; do
+    (( desired[$svc] > 0 )) || continue
+    if [[ -z "${seen_in_ps[$svc]+x}" ]]; then
+      log "same-SHA service ${svc} has no container in compose ps; redeploying" >&2
+      return 1
+    fi
+  done
+  for svc in "${non_oneshot[@]}"; do
+    rendered="${rendered_by_svc[$svc]}"
+    if [[ -n "${expected_id_by_ref[$rendered]+x}" ]]; then
+      svc_expected_id="${expected_id_by_ref[$rendered]}"
+    else
+      # A declared image on another tag/reference is stale, not a sidecar.
+      # Strip @digest first; only a trailing :port is a registry port.
+      repo_part="${rendered%%@*}"
+      [[ "${repo_part##*/}" == *:* ]] && repo_part="${repo_part%:*}"
+      stale_ref=0
+      for ((i = 0; i < ${#IMAGE_NAMES[@]}; i++)); do
+        [[ "$repo_part" == "${IMAGE_NAMES[$i]}" || "$repo_part" == "${IMAGE_REFS[$i]}" ]] && stale_ref=1
+      done
+      if (( stale_ref == 1 )); then
+        log "same-SHA service ${svc} renders stale release image ${rendered} (expected :${tag}); redeploying" >&2
+        return 1
+      fi
+      svc_expected_id=""
+      inspect_rc=0
+      svc_expected_id="$(reconcile_docker image inspect "$rendered" --format '{{.Id}}')" || inspect_rc=$?
+      (( inspect_rc == 124 )) && return 124
+      if (( inspect_rc != 0 )) || [[ -z "$svc_expected_id" ]]; then
+        log "same-SHA running-image check could not inspect rendered ${rendered} for ${svc}; redeploying" >&2
+        return 1
+      fi
+    fi
+    cids_output=""
+    ps_rc=0
+    cids_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" ps -q --status running "$svc")" || ps_rc=$?
+    (( ps_rc == 124 )) && return 124
+    if (( ps_rc != 0 )); then
+      log "same-SHA running-image check could not list running containers for ${svc}; redeploying" >&2
+      return 1
+    fi
+    running_count=0
+    while IFS= read -r cid; do
+      [[ -n "$cid" ]] && running_count=$((running_count + 1))
+    done <<< "$cids_output"
+    if [[ "$running_count" -ne "${desired[$svc]}" ]]; then
+      log "same-SHA service ${svc} running=${running_count} != desired=${desired[$svc]}; redeploying" >&2
+      return 1
+    fi
+    (( running_count == 0 )) && continue
+    while IFS= read -r cid; do
+      [[ -n "$cid" ]] || continue
+      cid_image_id=""
+      inspect_rc=0
+      cid_image_id="$(reconcile_docker inspect "$cid" --format '{{.Image}}')" || inspect_rc=$?
+      (( inspect_rc == 124 )) && return 124
+      if (( inspect_rc != 0 )) || [[ "$cid_image_id" != "$svc_expected_id" ]]; then
+        log "same-SHA running image mismatch for ${svc}: expected ${rendered} id=${svc_expected_id}, container ${cid} id=${cid_image_id:-inspect-failed}; redeploying" >&2
+        return 1
+      fi
+    done <<< "$cids_output"
+  done
+  return 0
+}
 release_files_skip_forward() {
   [[ "$CURRENT_FILE_STAGE_FAILED" -eq 0 ]] || return 1
   local relpath
+  # A tampered compose file must fail here, before it is rendered into the
+  # service model the running-image check trusts.
   for relpath in "${FILE_PATHS[@]}"; do
     if ! is_compose_file_path "$relpath"; then
       if ! verify_live_files; then
@@ -492,9 +664,13 @@ release_files_skip_forward() {
       return 1
     fi
   done
-  if verify_live_files; then return 0; fi
-  log "same-SHA live release files mismatched; skip-forward is forbidden, redeploying"
-  return 1
+  if ! verify_live_files; then
+    log "same-SHA live release files mismatched; skip-forward is forbidden, redeploying"
+    return 1
+  fi
+  local match_rc=0
+  release_running_images_match || match_rc=$?
+  return "$match_rc"
 }
 
 release_files_post_probe() { verify_live_files; }

@@ -31,7 +31,8 @@ if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then
   exit 0
 fi
 if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then
-  cat "{fixture}"; exit 0
+  if [ -f "{fixture}.redeployed" ]; then cat "{fixture}.redeployed"; else cat "{fixture}"; fi
+  exit 0
 fi
 if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
   printf 'backend:%s\n' "$D3_RELEASE_TAG"; exit 0
@@ -47,18 +48,22 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
 fi
 if [ "$1" = compose ] && [[ " $* " == *" up -d"* ]]; then
   echo REDEPLOYED >> "{log}"
+  printf 'backend\tbackend:%s\n' "$D3_RELEASE_TAG" > "{fixture}.redeployed"
 fi
 exit 0
 ''',
     )
 
 
-def test_same_sha_rerun_fails_when_long_running_service_image_is_old_tag(tmp_path):
-    """F1: a promoted SHA whose live service still names an older tag is not green.
+def test_same_sha_rerun_redeploys_when_long_running_service_image_is_old_tag(tmp_path):
+    """A promoted SHA whose live service still names an older tag is redeployed.
 
     The captured compose ps line is `backend<TAB>backend:abc123456789`. The target
-    tag is def567890123, so the old-tag service must not be classified as
-    "not referenced by any non-oneshot service".
+    tag is def567890123. last_good_release matching the target used to skip the
+    forward deploy and only reconcile (#144). The old live reference must now
+    force a real compose up on its own, and the service must not be classified as
+    "not referenced by any non-oneshot service". Image-id drift is covered
+    separately by test_same_sha_same_reference_different_image_id_redeploys.
     """
     env, log = base(tmp_path)
     manifest_path = Path(env["RELEASE_MANIFEST"])
@@ -76,10 +81,10 @@ def test_same_sha_rerun_fails_when_long_running_service_image_is_old_tag(tmp_pat
 
     result = run(env)
     out = result.stdout + result.stderr
-    assert result.returncode != 0, out
-    assert "backend" in out and "backend:abc123456789" in out
+    assert result.returncode == 0, out
+    assert "live image reference backend:abc123456789 != rendered backend:def567890123" in out
     assert "not referenced by any non-oneshot service" not in out
-    assert "REDEPLOYED" not in log.read_text()
+    assert "REDEPLOYED" in log.read_text()
 
 
 # Captured from `docker compose config --format json` (v5.8.1) after rendering

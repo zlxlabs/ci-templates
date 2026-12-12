@@ -134,6 +134,8 @@ LOCK_FD=9
 STAGING_PREFIX="$STATE_DIR/.release-${D3_RELEASE_TAG}-$$"
 PENDING_SIGNAL=""
 ROLLBACK_MODE=0
+# 1 only while the same-SHA recovery redeploy runs: excludes oneshot services.
+SAME_SHA_RECOVERY=0
 CURRENT_STAGED=0
 MUTATED=0
 
@@ -302,7 +304,9 @@ compose_list_services() {
   if [[ -f "$ENV_FILE" ]]; then
     compose_args+=(--env-file "$ENV_FILE")
   fi
-  services="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --services 2>&1)" || config_rc=$?
+  # stderr stays on the log. A rc=0 warning must not become a service name
+  # that oneshot rollback then passes to `compose up` (ci-templates#137).
+  services="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --services)" || config_rc=$?
   (( config_rc == 124 )) && return 1
   if (( config_rc != 0 )); then
     log "compose config --services failed; compose up will not run" >&2
@@ -409,6 +413,11 @@ reconcile_release_images() {
   local map_svc map_img
   while IFS=$'\t' read -r map_svc map_img; do
     [[ -n "$map_svc" && -n "$map_img" ]] || continue
+    if [[ -n "${service_images_map[$map_svc]+x}" && "${service_images_map[$map_svc]}" != "$map_img" ]]; then
+      # Replicas of one service on different images: no row may silently win.
+      echo "::error::release image reconcile service ${map_svc} reports replicas on different images (${service_images_map[$map_svc]} and ${map_img}); last_good_release has already been promoted to this SHA; this step does not trigger automatic rollback — manual host verification required" >&2
+      return 1
+    fi
     service_images_map["$map_svc"]="$map_img"
   done <<< "$service_ps_output"
 
@@ -472,16 +481,24 @@ reconcile_release_images() {
       }
       [[ -n "$container_id" ]] || continue
       saw_running_for_image=1
-      cid_image_id="$(reconcile_docker inspect "$container_id" --format '{{.Image}}')" || {
-        (( $? == 124 )) && return 1
-        mismatch_details="${mismatch_details}${svc}=${container_id}:<inspect failed>; "
-        continue
-      }
-      if [[ "$cid_image_id" == "$expected_id" ]]; then
-        matched_running=1
-      else
-        mismatch_details="${mismatch_details}${svc}=${container_id}:${cid_image_id}; "
-      fi
+      # A scaled service returns one id per replica. A newline would make
+      # inspect treat the second replica as a format argument.
+      local replica_id replica_rc=0 replica_image_id=""
+      while IFS= read -r replica_id; do
+        [[ -n "$replica_id" ]] || continue
+        replica_rc=0
+        replica_image_id="$(reconcile_docker inspect "$replica_id" --format '{{.Image}}')" || {
+          replica_rc=$?
+          (( replica_rc == 124 )) && return 1
+          mismatch_details="${mismatch_details}${svc}=${replica_id}:<inspect failed>; "
+          continue
+        }
+        if [[ "$replica_image_id" == "$expected_id" ]]; then
+          matched_running=1
+        else
+          mismatch_details="${mismatch_details}${svc}=${replica_id}:${replica_image_id}; "
+        fi
+      done <<< "$container_id"
     done
 
     echo "release image reconcile values:"
@@ -500,7 +517,7 @@ reconcile_release_images() {
       continue
     fi
 
-    if [[ "$matched_running" -eq 1 ]]; then
+    if [[ "$matched_running" -eq 1 && -z "$mismatch_details" ]]; then
       echo "::notice::release image reconcile passed for ${image_name}: expected_id=${expected_id}"
       continue
     fi
@@ -620,12 +637,24 @@ do_release() {
     [[ "$previous_sha" =~ ^[0-9a-f]{12}$ ]] || previous_sha=""
   fi
 
-  if [[ "$previous_sha" == "$D3_RELEASE_TAG" ]] && release_files_skip_forward; then
-    log "this SHA already in last_good_release; skip forward deploy; reconcile only"
-    return 0
+  local skip_rc=0
+  if [[ "$previous_sha" == "$D3_RELEASE_TAG" ]]; then
+    release_files_skip_forward || skip_rc=$?
+    if (( skip_rc == 124 )); then
+      log "same-SHA running-image check timed out; refusing an unbounded redeploy" >&2
+      return 1
+    fi
+    if (( skip_rc == 0 )); then
+      log "this SHA already in last_good_release; skip forward deploy; reconcile only"
+      return 0
+    fi
+    # Same-SHA recovery: the SHA already passed its probes, so its oneshot
+    # services already ran. Never replay them on the recovery redeploy.
+    SAME_SHA_RECOVERY=1
   fi
 
   release_files_deploy_current || current_rc=$?
+  SAME_SHA_RECOVERY=0
   if (( current_rc != 0 )) || [[ -n "$PENDING_SIGNAL" ]]; then
     log "new release failed before health gate"
   else
@@ -659,6 +688,28 @@ do_release() {
   fi
 
   if [[ -n "$previous_sha" && -n "$previous_manifest" && -f "$previous_manifest" && "$previous_sha" != "$D3_RELEASE_TAG" ]]; then
+    # Files were already installed and the previous manifest has nothing to
+    # restore. Replaying old images on the new compose would report a healthy
+    # rollback of a topology that was never last-good (#139). Refuse before the
+    # image-set comparison reloads the manifests. No file-backup state machine.
+    if [[ "${FILES_INSTALLED:-0}" -eq 1 ]]; then
+      # Any path this release already wrote must have a file record to restore.
+      # One unrelated file record is not a backup of the other paths (#139).
+      local previous_kind prev_relpath prev_hash installed_path
+      local -a missing_paths=()
+      local -A prev_file_set=()
+      while IFS=$'\t' read -r previous_kind prev_relpath prev_hash || [[ -n "$previous_kind" ]]; do
+        [[ "$previous_kind" == "file" && -n "$prev_relpath" ]] && prev_file_set["$prev_relpath"]=1
+      done < "$previous_manifest"
+      for installed_path in "${INSTALLED_FILE_PATHS[@]+"${INSTALLED_FILE_PATHS[@]}"}"; do
+        [[ -n "$installed_path" ]] || continue
+        [[ -n "${prev_file_set[$installed_path]+x}" ]] || missing_paths+=("$installed_path")
+      done
+      if [[ "${#missing_paths[@]}" -gt 0 ]]; then
+        log "rollback refused: current release installed managed files but last good manifest has no file record for: ${missing_paths[*]}; manual intervention required, containers left as-is" >&2
+        return 4
+      fi
+    fi
     # Rollback replays the PREVIOUS manifest's declared images via
     # deploy_group -> compose_release, but `compose up -d` always acts on the
     # full docker-compose.yml as it stands on the host right now. If the

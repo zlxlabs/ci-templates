@@ -448,12 +448,21 @@ process_intent() {
       fi
       ;;
     3)
-      set_status "$file" pending "$now"
-      append_event "$(printf '{"event":"deferred","run_number":%s,"run_attempt":%s,"rc":3,"at":%s}' \
-        "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
-      json="$(read_intent "$file")"
-      release_intents_lock
-      maybe_stale_alert "$file" "$json" "$webhook"
+      # Same rule as rc=6: the replay released intents.lock before waiting on
+      # the busy lock, so an operator may have written abandoned in that
+      # window. Only a still-running record goes back to pending (#138).
+      if [ "$(json_get "$json" status)" = "running" ]; then
+        set_status "$file" pending "$now"
+        append_event "$(printf '{"event":"deferred","run_number":%s,"run_attempt":%s,"rc":3,"at":%s}' \
+          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
+        json="$(read_intent "$file")"
+        release_intents_lock
+        maybe_stale_alert "$file" "$json" "$webhook"
+      else
+        append_event "$(printf '{"event":"deferred-ignored","run_number":%s,"run_attempt":%s,"rc":3,"status":%s,"at":%s}' \
+          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$(json_get "$json" status)")" "$(json_quote "$now")")"
+        release_intents_lock
+      fi
       ;;
     *)
       set_status "$file" failed "$now"
