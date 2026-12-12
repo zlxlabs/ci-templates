@@ -113,8 +113,13 @@ _last_good_copy() {
 _last_good_restore() {
   local restore_rc=0 src
   for src in last_good_tag last_good_digest; do
-    [ -f "$1/$src" ] || continue
-    ( set +e; rm -rf -- "$2/$src" && cp -- "$1/$src" "$2/$src" ) || restore_rc=1
+    if [ -f "$1/$src" ]; then
+      ( set +e; rm -rf -- "$2/$src" && cp -- "$1/$src" "$2/$src" ) || restore_rc=1
+    else
+      # 备份里没有 = 部署前本来就不存在(首次部署)。必须把本次刚写入的新文件一并
+      # 删掉:留着孤立的 tag/digest 会让下一次回滚拿到不成对的锚点(#152)。
+      ( set +e; rm -rf -- "$2/$src" ) || restore_rc=1
+    fi
   done
   [ "$restore_rc" -eq 0 ] || echo "::error::LAST-GOOD-RESTORE-FAILED: tag and digest were not restored together" >&2
   return "$restore_rc"
