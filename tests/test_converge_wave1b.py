@@ -265,6 +265,8 @@ def test_curl_argv_hides_url_and_api_error_skips_alert_stamp(tmp_path):
         assert "https://" not in argv
         assert f'url = "{webhook}"' in stdin
         assert "--config" in argv
+        # curl only skips ~/.curlrc when -q is the first argument (it may carry -v/--trace).
+        assert argv.splitlines()[0] == "-q"
         if body:
             assert body not in res.stdout + res.stderr
         assert marker in res.stderr

@@ -239,13 +239,15 @@ notify() {
   fi
 
   # URL stays on curl's stdin (--config -). argv must not contain it.
+  # -q must be curl's first argument, otherwise ~/.curlrc is still read and a
+  # -v/--trace there would print the webhook URL into logs.
   # set -e is ignored because callers invoke notify in an || list.
   cfg_url="${webhook//\\/\\\\}"
   cfg_url="${cfg_url//\"/\\\"}"
   resp_file="$(mktemp)" || return 1
   http_code="000"
   set +e
-  http_code="$(printf 'url = "%s"\n' "$cfg_url" | "$CURL_BIN" -sS --config - -o "$resp_file" -w '%{http_code}' \
+  http_code="$(printf 'url = "%s"\n' "$cfg_url" | "$CURL_BIN" -q -sS --config - -o "$resp_file" -w '%{http_code}' \
     -H 'Content-Type: application/json' \
     --data-binary "$payload")"
   curl_rc=$?
