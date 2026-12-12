@@ -188,20 +188,22 @@ PROBE_STATUS=()
 declare -A SEEN_IMAGE_NAMES=()
 
 load_manifest() {
-  local file="$1" line kind a b compose_count=0
+  local file="$1" line kind a b c mode compose_count=0
   [[ -f "$file" ]] || { log "manifest not found: $file" >&2; return 1; }
   IMAGE_NAMES=(); IMAGE_REFS=(); PROBE_URLS=(); PROBE_STATUS=(); SEEN_IMAGE_NAMES=()
-  FILE_PATHS=(); FILE_HASHES=(); SEEN_FILE_PATHS=(); FILE_STAGE_DIR=""
+  FILE_PATHS=(); FILE_HASHES=(); FILE_MODES=(); SEEN_FILE_PATHS=(); FILE_STAGE_DIR=""
   local header_seen=0
-  while IFS=$'\t' read -r kind a b; do
+  while IFS=$'\t' read -r kind a b c; do
     [[ -z "$kind" ]] && continue
     if [[ "$kind" == "D3_RELEASE_MANIFEST=1" ]]; then
+      [[ -z "$a" && -z "$b" && -z "$c" ]] || { log "unexpected extra column in manifest header" >&2; return 1; }
       header_seen=1
       continue
     fi
     [[ "$header_seen" -eq 1 ]] || { log "manifest header missing" >&2; return 1; }
     case "$kind" in
       image)
+        [[ -z "$c" ]] || { log "unexpected extra column in image record: $a" >&2; return 1; }
         validate_scalar "$a" || { log "unsafe image name in manifest" >&2; return 1; }
         validate_scalar "$b" || { log "unsafe image ref in manifest" >&2; return 1; }
         [[ "$a" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]] || { log "invalid image name: $a" >&2; return 1; }
@@ -214,6 +216,7 @@ load_manifest() {
         IMAGE_REFS+=("$ACR_REGISTRY/$ACR_NAMESPACE/$b")
         ;;
       probe)
+        [[ -z "$c" ]] || { log "unexpected extra column in probe record: $a" >&2; return 1; }
         validate_scalar "$a" || { log "unsafe probe URL" >&2; return 1; }
         probe_url_safe "$a" || { log "invalid probe URL: $a" >&2; return 1; }
         [[ "$b" =~ ^[1-5][0-9][0-9]$ ]] || { log "invalid probe status: $b" >&2; return 1; }
@@ -223,10 +226,19 @@ load_manifest() {
       file)
         release_file_path_safe "$a" || { log "unsafe or forbidden file path in manifest: $a" >&2; return 1; }
         [[ "$b" =~ ^[0-9a-f]{64}$ ]] || { log "invalid file sha256 in manifest: $a" >&2; return 1; }
+        if [[ -z "$c" ]]; then
+          mode="0644"
+        elif [[ "$c" == "0644" || "$c" == "0755" ]]; then
+          mode="$c"
+        else
+          log "invalid file mode in manifest: $a ($c)" >&2
+          return 1
+        fi
         [[ -z "${SEEN_FILE_PATHS[$a]+seen}" ]] || { log "duplicate file path in manifest: $a" >&2; return 1; }
         SEEN_FILE_PATHS["$a"]=1
         FILE_PATHS+=("$a")
         FILE_HASHES+=("$b")
+        FILE_MODES+=("$mode")
         is_compose_file_path "$a" && compose_count=$((compose_count + 1))
         ;;
       *) log "unknown manifest record: $kind" >&2; return 1 ;;
@@ -695,10 +707,10 @@ do_release() {
     if [[ "${FILES_INSTALLED:-0}" -eq 1 ]]; then
       # Any path this release already wrote must have a file record to restore.
       # One unrelated file record is not a backup of the other paths (#139).
-      local previous_kind prev_relpath prev_hash installed_path
+      local previous_kind prev_relpath prev_hash prev_mode installed_path
       local -a missing_paths=()
       local -A prev_file_set=()
-      while IFS=$'\t' read -r previous_kind prev_relpath prev_hash || [[ -n "$previous_kind" ]]; do
+      while IFS=$'\t' read -r previous_kind prev_relpath prev_hash prev_mode || [[ -n "$previous_kind" ]]; do
         [[ "$previous_kind" == "file" && -n "$prev_relpath" ]] && prev_file_set["$prev_relpath"]=1
       done < "$previous_manifest"
       for installed_path in "${INSTALLED_FILE_PATHS[@]+"${INSTALLED_FILE_PATHS[@]}"}"; do
@@ -796,7 +808,7 @@ do_release() {
   else
     log "no previous good release available; refusing pseudo-rollback" >&2
   fi
-  if (( ROLLBACK_CONFIG_FAILED == 1 )) || (( MUTATED == 1 && rollback_healthy == 0 )); then
+  if (( MUTATED == 1 && (ROLLBACK_CONFIG_FAILED == 1 || rollback_healthy == 0) )); then
     return 4
   fi
   [[ -n "$PENDING_SIGNAL" ]] && return 130

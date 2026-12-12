@@ -311,7 +311,9 @@ def test_files_json_rejects_bad_shapes_and_duplicates(tmp_path):
 
 
 def test_nonempty_files_require_root_and_tar_output(tmp_path):
-    (tmp_path / "docker-compose.yml").write_text("services: {}\n")
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text("services: {}\n")
+    compose.chmod(0o644)
     missing_root, _, _ = run_normalizer(
         tmp_path, valid_images(), files=["docker-compose.yml"],
         files_tar_out=tmp_path / "files.tar",
@@ -383,10 +385,16 @@ def test_files_reject_missing_directories_and_symlinks(tmp_path):
 
 
 def test_files_reject_size_and_count_limits(tmp_path):
-    (tmp_path / "docker-compose.yml").write_text("services: {}\n")
-    (tmp_path / "large.bin").write_bytes(b"x" * (1024 * 1024 + 1))
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text("services: {}\n")
+    compose.chmod(0o644)
+    large = tmp_path / "large.bin"
+    large.write_bytes(b"x" * (1024 * 1024 + 1))
+    large.chmod(0o644)
     for name in ("a.bin", "b.bin", "c.bin", "d.bin"):
-        (tmp_path / name).write_bytes(name.encode() * (1024 * 1024 // len(name)))
+        chunk = tmp_path / name
+        chunk.write_bytes(name.encode() * (1024 * 1024 // len(name)))
+        chunk.chmod(0o644)
     for declared in (
         ["docker-compose.yml", "large.bin"],
         ["docker-compose.yml", "a.bin", "b.bin", "c.bin", "d.bin"],
@@ -402,12 +410,20 @@ def test_files_reject_size_and_count_limits(tmp_path):
 
 def test_files_manifest_tar_contents_and_bytes_are_reproducible(tmp_path):
     root = tmp_path / "checkout"
-    root.mkdir()
+    (root / "bin").mkdir(parents=True)
     compose = b"services:\n  app:\n    image: example/app\n"
     config = b"worker_processes 1;\n"
-    (root / "docker-compose.yml").write_bytes(compose)
-    (root / "nginx.conf").write_bytes(config)
-    declared = ["docker-compose.yml", "nginx.conf"]
+    entrypoint = b"#!/bin/sh\nexec app \"$@\"\n"
+    specs = (
+        ("docker-compose.yml", compose, 0o644),
+        ("nginx.conf", config, 0o644),
+        ("bin/entrypoint.sh", entrypoint, 0o755),
+    )
+    for relpath, content, mode in specs:
+        target = root / relpath
+        target.write_bytes(content)
+        target.chmod(mode)
+    declared = [relpath for relpath, _, _ in specs]
     runs = []
     for name in ("first", "second"):
         out = tmp_path / name
@@ -421,8 +437,10 @@ def test_files_manifest_tar_contents_and_bytes_are_reproducible(tmp_path):
             b"image\tfrontend\tfrontend\n"
             b"image\tbackend\tbackend\n"
             b"probe\thttp://localhost/health\t200\n"
-            + f"file\tdocker-compose.yml\t{hashlib.sha256(compose).hexdigest()}\n".encode()
-            + f"file\tnginx.conf\t{hashlib.sha256(config).hexdigest()}\n".encode()
+            + "".join(
+                f"file\t{relpath}\t{hashlib.sha256(content).hexdigest()}\t{mode:04o}\n"
+                for relpath, content, mode in specs
+            ).encode()
         )
         assert manifest.read_bytes() == expected
         tar_path = out / "files.tar"
@@ -431,13 +449,64 @@ def test_files_manifest_tar_contents_and_bytes_are_reproducible(tmp_path):
         with tarfile.open(tar_path, "r:") as archive:
             members = archive.getmembers()
             assert [member.name for member in members] == declared
-            for member, content in zip(members, (compose, config)):
+            for member, (_, content, mode) in zip(members, specs):
                 assert member.uid == 0 and member.gid == 0
                 assert member.uname == "" and member.gname == ""
-                assert member.mtime == 0 and member.mode == 0o644
+                assert member.mtime == 0 and member.mode == mode
                 assert archive.extractfile(member).read() == content
         runs.append((manifest.read_bytes(), (out / "files.tar").read_bytes()))
     assert runs[0] == runs[1]
+
+
+@pytest.mark.parametrize("bad_mode", [0o600, 0o700, 0o666, 0o664, 0o775])
+def test_files_reject_unsupported_modes(tmp_path, bad_mode):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    compose = root / "docker-compose.yml"
+    compose.write_text("services: {}\n")
+    compose.chmod(0o644)
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n")
+    script.chmod(bad_mode)
+    result, manifest, _ = run_normalizer(
+        tmp_path, valid_images(), files=["docker-compose.yml", "run.sh"],
+        repo_root=root, files_tar_out=tmp_path / "files.tar",
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "release input invalid:" in result.stderr
+    assert "mode" in result.stderr.lower()
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        ["deploy/docker-compose.yml"],
+        ["deploy/docker-compose.yaml"],
+        ["nested/compose.yml"],
+        ["a/b/compose.yaml"],
+        ["docker-compose.yml", "deploy/docker-compose.yml"],
+    ],
+)
+def test_files_reject_subdirectory_compose_paths(tmp_path, declared):
+    root = tmp_path / "checkout"
+    for relpath in [*declared, "docker-compose.yml", "conf/nginx.conf"]:
+        target = root / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("services: {}\n")
+        target.chmod(0o644)
+    rejected, _, _ = run_normalizer(
+        tmp_path / "bad", valid_images(), files=declared,
+        repo_root=root, files_tar_out=tmp_path / "bad" / "files.tar",
+    )
+    assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+    assert "compose" in rejected.stderr.lower()
+
+    accepted, _, _ = run_normalizer(
+        tmp_path / "ok", valid_images(), files=["docker-compose.yml", "conf/nginx.conf"],
+        repo_root=root, files_tar_out=tmp_path / "ok" / "files.tar",
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
 def test_probe_url_nfkc_urlsplit_valueerror_becomes_validation_error(tmp_path):
