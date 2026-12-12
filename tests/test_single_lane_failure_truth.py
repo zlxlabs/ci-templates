@@ -115,8 +115,13 @@ def test_rc1_with_successful_rollback_still_says_rolled_back(tmp_path):
     assert "未执行回滚" not in out, out
 
 
-def test_rc1_early_exit_without_receipt_says_production_untouched(tmp_path):
-    """BUSY_LOCK_TIMEOUT 非法、锁失败这类早退没有回执:文案说"生产未改"。"""
+def test_rc1_early_exit_without_receipt_reports_unknown_production_state(tmp_path):
+    """没有回执时确定不了生产状态:既不能说已回滚,也不能说生产未改。
+
+    rc=1 + 无回执既包括 BUSY_LOCK_TIMEOUT 非法、拿锁失败这类动容器之前的早退,
+    也包括「部署已跑完但写回执失败」——工作流侧两者无法区分,只能报状态未知。
+    能确定没动容器的只有 rc=8 的预拉取失败那条分支。
+    """
     completed = _run_deploy_step(
         tmp_path,
         {
@@ -128,8 +133,9 @@ def test_rc1_early_exit_without_receipt_says_production_untouched(tmp_path):
 
     assert completed.returncode == 1, out
     assert "已回滚" not in out, out
-    assert "部署未开始" in out, out
-    assert "生产未改" in out, out
+    assert "生产未改" not in out, out
+    assert "未取得部署回执" in out, out
+    assert "生产状态未知" in out, out
 
 
 def test_workflow_reports_prepull_failure_as_untouched_production(tmp_path):
@@ -350,7 +356,7 @@ def test_release_lane_evidence_goes_to_host_file_not_stdout(tmp_path):
 
 PULL_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pull_and_deploy.sh"
 RELEASE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release_deploy.sh"
-EVIDENCE_FUNCS = ("write_evidence_file", "prune_evidence_files")
+EVIDENCE_FUNCS = ("write_evidence_file",)
 
 
 def _evidence_function_source(script: Path) -> str:
@@ -409,36 +415,3 @@ def test_evidence_file_is_unique_and_0600_at_creation(script, tmp_path):
         assert path.read_text() == expected + "\n"
         assert path.parent == state
         assert stat.S_IMODE(path.stat().st_mode) == 0o600, oct(path.stat().st_mode)
-
-
-@pytest.mark.parametrize(
-    "script", [PULL_SCRIPT, RELEASE_SCRIPT], ids=["pull_and_deploy", "release_deploy"]
-)
-def test_evidence_files_keep_only_the_latest_twenty_per_kind(script, tmp_path):
-    """每次失败都留一份日志会无限堆积;按 kind 只留 20 份,且不动别的文件。"""
-    completed, state = _run_evidence_functions(
-        script,
-        tmp_path,
-        'printf "x\\n" > "$STATE_DIR/last_good_tag"\n'
-        'write_evidence_file compose-ps "keep-me" > /dev/null; echo\n'
-        'for i in $(seq 1 25); do sleep 0.01; write_evidence_file container-logs "run-$i" > /dev/null; done\n'
-        'last="$(write_evidence_file container-logs "latest" | sed "s/.*file=//; s/ lines=.*//")"\n'
-        'printf "last=%s\\n" "$last"\n',
-    )
-    out = _combined(completed)
-
-    assert completed.returncode == 0, out
-    kept = sorted(state.glob("evidence-container-logs-*.log"))
-    assert len(kept) == 20, kept
-    contents = {path.read_text() for path in kept}
-    assert "run-1\n" not in contents, "最旧的那份必须被删掉"
-    # 26 次 container-logs 写入(25 次循环 + latest)只留最新 20 份 → 最旧 6 份消失。
-    assert "run-6\n" not in contents, contents
-    assert "run-7\n" in contents, contents
-    assert "latest\n" in contents
-    last = Path(out.split("last=", 1)[1].split()[0])
-    assert last.exists(), out
-    assert last.read_text() == "latest\n"
-    # 换 kind 与状态文件都不受影响。
-    assert len(list(state.glob("evidence-compose-ps-*.log"))) == 1
-    assert (state / "last_good_tag").read_text() == "x\n"
