@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import stat
 import subprocess
@@ -284,11 +285,30 @@ def test_explicit_dedicated_key_bytes_are_stored(tmp_path, sentinel_dotenv):
 
 
 def test_unreadable_key_exits_before_gh(tmp_path, sentinel_dotenv):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses DAC mode 0000")
     result, calls, inf_calls = _invoke(
         tmp_path,
         _export_list(("ACR_USERNAME", ACR_USER), ("ACR_PASSWORD", ACR_PASS)),
         {"INFISICAL_TOKEN": "fake-infisical-token-s3ntinel"},
         key_mode=0,
+    )
+    assert result.returncode != 0
+    assert "找不到 SSH 私钥" in result.stderr
+    assert calls == []
+    assert inf_calls == []
+
+
+def test_directory_key_path_exits_before_gh(tmp_path, sentinel_dotenv):
+    """ssh_key_path 指向目录时，无论是否 root 都稳定拒绝且不调用 gh。"""
+    key_dir = tmp_path / "not-a-file-dir"
+    key_dir.mkdir()
+    result, calls, inf_calls = _invoke(
+        tmp_path,
+        _export_list(("ACR_USERNAME", ACR_USER), ("ACR_PASSWORD", ACR_PASS)),
+        {"INFISICAL_TOKEN": "fake-infisical-token-s3ntinel"},
+        repo_args=["owner/demo-repo", str(key_dir)],
+        plant_home_key=True,
     )
     assert result.returncode != 0
     assert "找不到 SSH 私钥" in result.stderr
