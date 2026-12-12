@@ -29,6 +29,7 @@ from test_release_deploy import (
 from test_pull_and_deploy import (
     _base_env,
     _mock_curl_sequence,
+    _mock_docker_evidence,
     _run,
     _write_exec,
 )
@@ -261,60 +262,36 @@ def test_single_lane_probe_evidence_goes_to_host_file_not_stdout(tmp_path):
     """探针失败时 compose logs 正文里可能是凭据/业务数据,一律不许多印到 stdout。"""
     mock_dir = tmp_path / "bin"
     mock_dir.mkdir()
-    env = _base_env_with_evidence(tmp_path, mock_dir)
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="500")
+    env["GIT_SHA"] = "new2222"
     good = Path(env["STATE_DIR"]) / "last_good_tag"
     good.parent.mkdir(parents=True, exist_ok=True)
     good.write_text("old1111\n")
-
-    result = _run(env)
-    out = result.stdout + result.stderr
-
-    assert result.returncode == 1, out
-    assert LEAK_MARKER not in out, out
-    logs_file, logs_fields = _evidence_summary(out, "container-logs")
-    assert logs_fields["lines"] == "1", logs_fields
-    assert logs_fields["rc"] == "0", logs_fields
-    logs_bytes = logs_file.read_text()
-    assert LEAK_MARKER in logs_bytes
-    assert stat.S_IMODE(logs_file.stat().st_mode) == 0o600, oct(logs_file.stat().st_mode)
-    assert logs_file.parent == Path(env["STATE_DIR"])
-
-    ps_file, _ = _evidence_summary(out, "compose-ps")
-    assert LEAK_MARKER in ps_file.read_text()
-    assert stat.S_IMODE(ps_file.stat().st_mode) == 0o600
-
-
-def _base_env_with_evidence(tmp_path: Path, mock_dir: Path) -> dict:
-    env = _base_env(tmp_path, mock_dir=mock_dir, status="500")
-    env["GIT_SHA"] = "new2222"
     _write_exec(
         mock_dir / "curl",
         _mock_curl_sequence(tmp_path / "curl-seq.log", [("500", 0), ("500", 0), ("200", 0)]),
     )
     _write_exec(
         mock_dir / "docker",
-        f"""#!/bin/bash
-echo "$@" >> "{env['DOCKER_LOG']}"
-if [ "$1" = "compose" ] && [ "$2" = "ps" ] && [ "$#" -eq 2 ]; then
-  printf '%s\\n' '{LEAK_MARKER}-ps'
-  exit 0
-fi
-if [ "$1" = "compose" ] && [ "$2" = "logs" ]; then
-  printf '%s\\n' '{LEAK_MARKER}-logs'
-  exit 0
-fi
-if [ "$1" = "image" ] && [ "$2" = "inspect" ] && [[ "$*" == *"{{index .RepoDigests 0}}"* ]]; then
-  printf '%s\\n' "registry.example.com/ns/demo@sha256:digest-a"
-  exit 0
-fi
-if [ "$1" = "pull" ] && [ "$#" -eq 2 ]; then exit 0; fi
-if [ "$1" = "tag" ] && [ "$#" -eq 3 ]; then exit 0; fi
-if [ "$1" = "compose" ] && [ "$2" = "up" ] && [ "$3" = "-d" ] && [ "$#" -eq 3 ]; then exit 0; fi
-echo "unexpected-docker: $*" >&2
-exit 97
-""",
+        _mock_docker_evidence(Path(env["DOCKER_LOG"])),
     )
-    return env
+
+    result = _run(env)
+    out = result.stdout + result.stderr
+
+    assert result.returncode == 1, out
+    assert "new-container running" not in out, out
+    assert "new-container last-line" not in out, out
+    logs_file, logs_fields = _evidence_summary(out, "container-logs")
+    assert logs_fields["lines"] == "1", logs_fields
+    assert logs_fields["rc"] == "0", logs_fields
+    assert "new-container last-line" in logs_file.read_text()
+    assert stat.S_IMODE(logs_file.stat().st_mode) == 0o600, oct(logs_file.stat().st_mode)
+    assert logs_file.parent == Path(env["STATE_DIR"])
+
+    ps_file, _ = _evidence_summary(out, "compose-ps")
+    assert "new-container running" in ps_file.read_text()
+    assert stat.S_IMODE(ps_file.stat().st_mode) == 0o600
 
 
 def test_release_lane_evidence_goes_to_host_file_not_stdout(tmp_path):
