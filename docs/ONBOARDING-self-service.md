@@ -98,10 +98,10 @@ python3 -c "import yaml;d=yaml.safe_load(open('.github/workflows/deploy.yml'));p
 在 ci-templates 仓库根目录按其脚本用法为目标仓设置舰队 secrets：
 
 ```sh
-DEPLOY_HOST_IP='<tailscale-ip>' scripts/set-fleet-secrets.sh <owner/repo> [ssh_key_path]
+DEPLOY_HOST_IP='<tailscale-ip>' scripts/set-fleet-secrets.sh <owner/repo> <ssh_key_path>
 ```
 
-`DEPLOY_HOST_IP` 必须是 runner 可达的 Tailscale IP/MagicDNS；可选第二参数为 SSH 私钥路径。执行前核对目标仓与 host；完成后在业务仓 Settings → Secrets and variables → Actions 确认所需 secret 值已配置（只确认非空，不打印值）。自托管 runner 不需要 `TS_AUTHKEY` / `CI_TEMPLATES_PAT`，但 caller 仍须照常映射这两个 secret，因为 reusable workflow 的 secrets 接口要求显式传入。六个必需 secret（`ACR_USERNAME`、`ACR_PASSWORD`、`SSH_DEPLOY_KEY`、`KNOWN_HOSTS`、`TS_AUTHKEY`、`CI_TEMPLATES_PAT`）逐个映射，外加可选的 `FEISHU_CI_WEBHOOK`（`required: false`：仓里没配也能部署，配了才发部署告警，取不到值时通知层打 warning 后跳过）。不使用 `secrets: inherit`。
+`DEPLOY_HOST_IP` 必须是 runner 可达的 Tailscale IP/MagicDNS；第二参数 `<ssh_key_path>` 必填，必须是该服务/目标主机的专用部署私钥路径，禁止传个人通用私钥（例如 `~/.ssh/id_ed25519`）。执行前核对目标仓与 host；完成后在业务仓 Settings → Secrets and variables → Actions 确认所需 secret 值已配置（只确认非空，不打印值）。自托管 runner 不需要 `TS_AUTHKEY` / `CI_TEMPLATES_PAT`，但 caller 仍须照常映射这两个 secret，因为 reusable workflow 的 secrets 接口要求显式传入。六个必需 secret（`ACR_USERNAME`、`ACR_PASSWORD`、`SSH_DEPLOY_KEY`、`KNOWN_HOSTS`、`TS_AUTHKEY`、`CI_TEMPLATES_PAT`）逐个映射，外加可选的 `FEISHU_CI_WEBHOOK`（`required: false`：仓里没配也能部署，配了才发部署告警，取不到值时通知层打 warning 后跳过）。不使用 `secrets: inherit`。
 
 ## 4. 核对 caller 与 compose
 

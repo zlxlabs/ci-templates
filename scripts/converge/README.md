@@ -17,7 +17,12 @@ install -m 644 scripts/converge/systemd/d3-converge.timer   /etc/systemd/system/
 sed -i -e "s/__DEPLOY_USER__/${ssh_user}/g" \
        -e "s#__CONVERGE_SH__#${home}/.d3-converge/bin/converge.sh#" \
        /etc/systemd/system/d3-converge.service
-install -o "$ssh_user" -g "$ssh_user" -m 755 -D \
+install -d -o "$ssh_user" -g "$ssh_user" -m 700 \
+  "${home}/.d3-converge" \
+  "${home}/.d3-converge/bin" \
+  "${home}/.d3-converge/intents" \
+  "${home}/.d3-converge/scripts"
+install -o "$ssh_user" -g "$ssh_user" -m 755 \
   scripts/converge/converge.sh "${home}/.d3-converge/bin/converge.sh"
 systemctl daemon-reload
 systemctl enable --now d3-converge.timer

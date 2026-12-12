@@ -28,7 +28,10 @@ install -m 644 scripts/host-gc/systemd/d3-docker-image-gc.timer   /etc/systemd/s
 sed -i -e "s/__DEPLOY_USER__/${ssh_user}/g" \
        -e "s#__GC_SH__#${home}/.d3-host-gc/bin/docker-image-gc.sh#" \
        /etc/systemd/system/d3-docker-image-gc.service
-install -o "$ssh_user" -g "$ssh_user" -m 755 -D \
+install -d -o "$ssh_user" -g "$ssh_user" -m 700 \
+  "${home}/.d3-host-gc" \
+  "${home}/.d3-host-gc/bin"
+install -o "$ssh_user" -g "$ssh_user" -m 755 \
   scripts/host-gc/docker-image-gc.sh "${home}/.d3-host-gc/bin/docker-image-gc.sh"
 systemctl daemon-reload
 systemctl enable --now d3-docker-image-gc.timer
