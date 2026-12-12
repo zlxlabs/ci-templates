@@ -605,16 +605,17 @@ probe_release() {
 
 # 容器日志与 compose ps 的正文只落主机取证文件(#140)。本脚本的 stdout 会被
 # workflow 原样 print 进公开仓的 Actions 日志,正文里可能有凭据或业务数据。
-# 成功时向 stdout 输出一行 `file=<路径> lines=<行数>`,权限 0600;失败时打
-# warning 并返回 1,由调用方降级成 file=unavailable。
+# 成功时向 stdout 输出一行 `file=<路径> lines=<行数>`;失败时打 warning 并返回 1,
+# 由调用方降级成 file=unavailable。
+#
+# mktemp 在 umask 077 下原子创建:文件生来就是 0600、名字唯一、绝不覆盖已有文件。
 #
 # 与 scripts/pull_and_deploy.sh 的同名函数一致:两个车道本来就各自持有一份
 # log/evidence 逻辑(刻意分叉的两个模板),这里不为了 DRY 新建第三个模块。
 write_evidence_file() {
-  local kind="$1" content="$2" path lines=0
+  local kind="$1" content="$2" path="" lines=0
   mkdir -p -- "$STATE_DIR" 2>/dev/null || true
-  path="${STATE_DIR}/evidence-${kind}-${D3_RELEASE_TAG}-$(date -u '+%Y%m%dT%H%M%SZ').log"
-  if ! ( umask 077; : > "$path" ); then
+  if ! path="$( umask 077; mktemp "${STATE_DIR}/evidence-${kind}-${D3_RELEASE_TAG}-XXXXXX.log" )"; then
     echo "::warning::failed to create ${kind} evidence file; its content is withheld from the log" >&2
     return 1
   fi
@@ -622,11 +623,23 @@ write_evidence_file() {
     echo "::warning::failed to write ${kind} evidence file" >&2
     return 1
   fi
-  chmod 0600 -- "$path" 2>/dev/null || true
+  prune_evidence_files "$kind"
   if [[ -n "$content" ]]; then
     lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
   fi
   printf 'file=%s lines=%s' "$path" "$lines"
+}
+
+# 取证文件按 kind 只留最新 20 份(同上:不清理会无限堆积)。只按本函数写出的
+# 文件名匹配,不碰 STATE_DIR 里别的东西。
+prune_evidence_files() {
+  local kind="$1" keep=20 path index=0
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    index=$((index + 1))
+    [ "$index" -gt "$keep" ] || continue
+    rm -f -- "$path" || true
+  done < <(ls -1t -- "${STATE_DIR}/evidence-${kind}-"*.log 2>/dev/null)
 }
 
 promote() {
