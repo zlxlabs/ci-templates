@@ -41,11 +41,21 @@ ISO_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
 def sanitize_deploy_dir(deploy_dir: str) -> str:
-    """Python 镜像,与 pull_and_deploy.sh::sanitize_deploy_dir 逐字符同一规则。"""
-    stripped = deploy_dir.lstrip("/")
-    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", stripped)
-    hash8 = hashlib.sha256(deploy_dir.encode()).hexdigest()[:8]
-    return f"{sanitized}-{hash8}"
+    """Python 镜像：与 deferred_intent.sh 在 LC_ALL=C 下按字节同一规则。"""
+    raw = deploy_dir.encode()
+    stripped = raw.lstrip(b"/")
+
+    def keep(byte: int) -> bool:
+        return (
+            48 <= byte <= 57
+            or 65 <= byte <= 90
+            or 97 <= byte <= 122
+            or byte in b"._-"
+        )
+
+    sanitized = bytes(byte if keep(byte) else ord("_") for byte in stripped)
+    hash8 = hashlib.sha256(raw).hexdigest()[:8]
+    return f"{sanitized.decode('ascii')}-{hash8}"
 
 
 def _intent_env(tmp_path: Path, *, timeout: str = "1") -> dict:

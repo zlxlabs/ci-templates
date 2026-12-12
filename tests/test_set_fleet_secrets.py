@@ -66,7 +66,17 @@ def sentinel_dotenv():
         path.write_bytes(previous) if existed else path.unlink(missing_ok=True)
 
 
-def _invoke(tmp_path: Path, payload, extra: dict[str, str] | None = None):
+def _invoke(
+    tmp_path: Path,
+    payload,
+    extra: dict[str, str] | None = None,
+    *,
+    repo_args: list[str] | None = None,
+    key_text: str | None = None,
+    key_name: str = "id_ed25519",
+    key_mode: int | None = None,
+    plant_home_key: bool = False,
+):
     bindir, cap = tmp_path / "bin", tmp_path / "capture"
     bindir.mkdir()
     cap.mkdir()
@@ -89,12 +99,20 @@ def _invoke(tmp_path: Path, payload, extra: dict[str, str] | None = None):
         '"$cap/argv-$n.json" "$@"\ncat > "$cap/stdin-$n.bin"\n'
     ))
     _exec(bindir / "ssh-keyscan", f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(KNOWN)}\n")
-    key = tmp_path / "id_ed25519"
-    key.write_text(SSH_KEY)
+    key = tmp_path / key_name
+    key.write_text(SSH_KEY if key_text is None else key_text)
+    if key_mode is not None:
+        key.chmod(key_mode)
     home = tmp_path / "home"
     home.mkdir()
+    if plant_home_key:
+        ssh_dir = home / ".ssh"
+        ssh_dir.mkdir()
+        (ssh_dir / "id_ed25519").write_text(SSH_KEY)
+    if repo_args is None:
+        repo_args = ["owner/demo-repo", str(key)]
     result = subprocess.run(
-        ["bash", str(SCRIPT), "owner/demo-repo", str(key)],
+        ["bash", str(SCRIPT), *repo_args],
         cwd=str(REPO_ROOT), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={
             "PATH": f"{bindir}:/usr/bin:/bin:/usr/local/bin", "HOME": str(home),
@@ -226,3 +244,53 @@ def test_universal_auth_logs_in_then_exports(tmp_path, sentinel_dotenv):
         assert UA_TOKEN not in " ".join(argv)
     assert UA_SECRET not in result.stderr and UA_TOKEN not in result.stderr
     assert UA_SECRET not in result.stdout and UA_TOKEN not in result.stdout
+
+
+@pytest.mark.parametrize("args", [["owner/demo-repo"], ["owner/demo-repo", ""]])
+def test_missing_key_arg_ignores_default_private_key(tmp_path, sentinel_dotenv, args):
+    """缺第二参数时失败，即使 HOME/.ssh/id_ed25519 存在也不调用 gh。"""
+    result, calls, inf_calls = _invoke(
+        tmp_path,
+        _export_list(("ACR_USERNAME", ACR_USER), ("ACR_PASSWORD", ACR_PASS)),
+        {"INFISICAL_TOKEN": "fake-infisical-token-s3ntinel"},
+        repo_args=args,
+        plant_home_key=True,
+    )
+    assert result.returncode != 0
+    assert "用法" in result.stderr
+    assert calls == []
+    assert inf_calls == []
+
+
+def test_explicit_dedicated_key_bytes_are_stored(tmp_path, sentinel_dotenv):
+    """第二参数指向专用私钥时，写入的是该文件字节，不是个人默认私钥。"""
+    dedicated = "DEDICATED_DEPLOY_KEY_s3ntinel_not_personal\n"
+    result, calls, _ = _invoke(
+        tmp_path,
+        _export_list(("ACR_USERNAME", ACR_USER), ("ACR_PASSWORD", ACR_PASS)),
+        {"INFISICAL_TOKEN": "fake-infisical-token-s3ntinel"},
+        key_text=dedicated,
+        key_name="svc_deploy_ed25519",
+        plant_home_key=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    ssh_calls = [
+        stdin for argv, stdin in calls
+        if len(argv) >= 3 and argv[:2] == ["secret", "set"] and argv[2] == "SSH_DEPLOY_KEY"
+    ]
+    assert ssh_calls == [dedicated.encode()]
+    assert "svc_deploy_ed25519" in result.stdout
+    assert "id_ed25519" not in result.stdout
+
+
+def test_unreadable_key_exits_before_gh(tmp_path, sentinel_dotenv):
+    result, calls, inf_calls = _invoke(
+        tmp_path,
+        _export_list(("ACR_USERNAME", ACR_USER), ("ACR_PASSWORD", ACR_PASS)),
+        {"INFISICAL_TOKEN": "fake-infisical-token-s3ntinel"},
+        key_mode=0,
+    )
+    assert result.returncode != 0
+    assert "找不到 SSH 私钥" in result.stderr
+    assert calls == []
+    assert inf_calls == []

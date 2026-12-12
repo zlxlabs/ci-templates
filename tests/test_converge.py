@@ -60,6 +60,15 @@ def _base_env(tmp_path: Path, *, webhook: str = FEISHU_WEBHOOK) -> dict:
         curl_bin,
         "#!/bin/bash\n"
         f"printf '%s\\n' \"$@\" >> '{curl_log}'\n"
+        "out=''\n"
+        "prev=''\n"
+        "for arg in \"$@\"; do\n"
+        "  if [ \"$prev\" = -o ]; then out=$arg; fi\n"
+        "  prev=$arg\n"
+        "done\n"
+        "if [ -n \"$out\" ] && [ \"$out\" != /dev/null ]; then\n"
+        "  printf '%s' '{\"errcode\":0,\"code\":0}' > \"$out\"\n"
+        "fi\n"
         "printf '%s' '200'\n"
         "exit 0\n",
     )
@@ -271,8 +280,11 @@ def test_rc0_marks_deployed_events_and_optional_info_card(
         assert "msg_type" in argv
         assert "info" in argv
         assert "-sS" in argv
-        assert "/dev/null" in argv
+        assert "--config" in argv
         assert "%{http_code}" in argv
+        assert "/dev/null" not in argv
+        assert "http://" not in argv
+        assert "https://" not in argv
     else:
         assert argv.strip() == ""
     _assert_no_webhook_leak(res, env)
@@ -339,9 +351,14 @@ def test_rc3_returns_to_pending_increments_attempts_no_notify(tmp_path):
     _assert_no_webhook_leak(res, env)
 
 
-@pytest.mark.parametrize("rc", [1, 4, 5])
-def test_failed_rc_marks_failed_sends_p1_and_next_round_does_not_run(tmp_path, rc):
-    """(c) rc=1/4/5 → failed 并发 P1；下一轮不再执行。"""
+@pytest.mark.parametrize(
+    "rc,severity",
+    [(1, "P1"), (4, "P0"), (5, "P0")],
+)
+def test_failed_rc_marks_failed_sends_expected_severity_and_next_round_does_not_run(
+    tmp_path, rc, severity
+):
+    """rc=1 → P1 且写明已自动回滚；rc=4/5 → P0，不得声称已自动回滚。"""
     env = _base_env(tmp_path)
     write_intent(env)
     logs = _install_fake_script(env, rc=rc)
@@ -355,8 +372,17 @@ def test_failed_rc_marks_failed_sends_p1_and_next_round_does_not_run(tmp_path, r
     assert "attempt" in kinds
     assert "failed" in kinds
     argv = _curl_argv(env)
-    assert "P1" in argv
+    assert severity in argv
     assert "msg_type" in argv
+    if rc == 1:
+        assert "已自动回滚" in argv
+    else:
+        assert "已自动回滚" not in argv
+        assert "P1" not in argv
+        if rc == 4:
+            assert "回滚未证" in argv
+        else:
+            assert "镜像身份未证" in argv
     assert _run_count(logs) == 1
     _assert_no_webhook_leak(first, env)
 
@@ -584,10 +610,12 @@ def test_webhook_dispatch_never_leaks_url(
     argv = _curl_argv(env)
     if expect_send:
         assert expect_marker in argv
-        assert webhook in argv
+        assert webhook not in argv
+        assert "http://" not in argv
+        assert "https://" not in argv
         assert "P1" in argv
         assert "-sS" in argv
-        assert "/dev/null" in argv
+        assert "--config" in argv
         assert "%{http_code}" in argv
     else:
         assert argv.strip() == ""

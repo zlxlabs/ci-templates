@@ -1,8 +1,9 @@
 #!/bin/bash
 # Host-side deferred-deploy converger (ci-templates #95 C2).
 # Zero deploy logic: replay ~/.d3-converge/scripts/<script_ref> with the
-# intent's deploy_env whitelist. JSON I/O uses bash/coreutils/sed/flock/curl
-# only (same tools as C1). Never prints webhook URLs or curl response bodies.
+# intent's deploy_env whitelist. Intent JSON stays bash/coreutils/sed/flock.
+# notify uses python3 only to require an integer 0 business code, and never
+# prints webhook URLs or curl response bodies.
 set -euo pipefail
 
 : "${HOME:?HOME required}"
@@ -192,11 +193,18 @@ set_last_alert_at() {
 notify() {
   local severity="$1" title="$2" body="$3" webhook="$4"
   local host kind icon template heading payload http_code curl_rc content
+  local resp_file cfg_url api_rc
 
   if [ -z "$webhook" ]; then
     echo "[converge] notify: empty-webhook" >&2
     return 1
   fi
+  case "$webhook" in
+    *$'\n'*|*$'\r'*)
+      echo "[converge] notify: invalid-webhook" >&2
+      return 1
+      ;;
+  esac
 
   host="$(webhook_host "$webhook")"
   case "$host" in
@@ -230,27 +238,80 @@ notify() {
       "$(json_quote "$body")")"
   fi
 
+  # URL stays on curl's stdin (--config -). argv must not contain it.
+  # set -e is ignored because callers invoke notify in an || list.
+  cfg_url="${webhook//\\/\\\\}"
+  cfg_url="${cfg_url//\"/\\\"}"
+  resp_file="$(mktemp)" || return 1
   http_code="000"
   set +e
-  http_code="$("$CURL_BIN" -sS -o /dev/null -w '%{http_code}' \
+  http_code="$(printf 'url = "%s"\n' "$cfg_url" | "$CURL_BIN" -sS --config - -o "$resp_file" -w '%{http_code}' \
     -H 'Content-Type: application/json' \
-    -d "$payload" \
-    "$webhook")"
+    --data-binary "$payload")"
   curl_rc=$?
   set -e
   http_code="${http_code:-000}"
+  http_code="${http_code%%[!0-9]*}"
 
   if [ "$curl_rc" -ne 0 ]; then
+    rm -f -- "$resp_file"
     echo "[converge] notify: send-failed http=${http_code}" >&2
     return 1
   fi
   case "$http_code" in
-    2[0-9][0-9]) return 0 ;;
+    2[0-9][0-9]) ;;
     *)
+      rm -f -- "$resp_file"
       echo "[converge] notify: send-failed http=${http_code}" >&2
       return 1
       ;;
   esac
+
+  set +e
+  python3 - "$kind" "$resp_file" <<'PY'
+import json, sys
+kind, path = sys.argv[1], sys.argv[2]
+
+def fail(key, value):
+    sys.stderr.write("[converge] notify: api-error %s=%s\n" % (key, value))
+    sys.exit(1)
+
+def describe(value):
+    if type(value) is int:
+        return str(value)
+    if type(value) is bool:
+        return "true" if value else "false"
+    return "invalid"
+
+try:
+    raw = open(path, "rb").read()
+    if not raw.strip():
+        fail("code", "invalid")
+    data = json.loads(raw)
+except Exception:
+    fail("code", "invalid")
+if type(data) is not dict:
+    fail("code", "invalid")
+if kind == "wecom":
+    if "errcode" not in data:
+        fail("errcode", "missing")
+    if type(data["errcode"]) is not int or data["errcode"] != 0:
+        fail("errcode", describe(data["errcode"]))
+else:
+    if "code" in data:
+        key = "code"
+    elif "StatusCode" in data:
+        key = "StatusCode"
+    else:
+        fail("code", "missing")
+    if type(data[key]) is not int or data[key] != 0:
+        fail(key, describe(data[key]))
+PY
+  api_rc=$?
+  set -e
+  rm -f -- "$resp_file"
+  [ "$api_rc" -eq 0 ] || return 1
+  return 0
 }
 
 # rc of the last deploy-script invocation (set -e cannot see it).
@@ -464,15 +525,50 @@ process_intent() {
         release_intents_lock
       fi
       ;;
+    4)
+      # rc=4: rollback health unproven or rollback skipped. Not "already rolled back".
+      if [ "$(json_get "$json" status)" = "running" ]; then
+        set_status "$file" failed "$now"
+        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":4,"at":%s}' \
+          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
+        release_intents_lock
+        notify P0 \
+          "自动部署异常（回滚未证）" \
+          "rc=4：回滚健康未证，或按策略跳过回滚。生产状态未证明，需立即人工核查。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
+          "$webhook" || true
+      else
+        release_intents_lock
+      fi
+      ;;
+    5)
+      # rc=5: new version probe passed, running image identity did not.
+      if [ "$(json_get "$json" status)" = "running" ]; then
+        set_status "$file" failed "$now"
+        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":5,"at":%s}' \
+          "$snapshot_run" "$snapshot_attempt" "$(json_quote "$now")")"
+        release_intents_lock
+        notify P0 \
+          "自动部署异常（镜像身份未证）" \
+          "rc=5：新版本探针已过，但运行中镜像身份对账失败。需立即人工核查。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
+          "$webhook" || true
+      else
+        release_intents_lock
+      fi
+      ;;
     *)
-      set_status "$file" failed "$now"
-      append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":%s,"at":%s}' \
-        "$snapshot_run" "$snapshot_attempt" "$rc" "$(json_quote "$now")")"
-      release_intents_lock
-      notify P1 \
-        "自动部署失败" \
-        "自动部署失败（rc=${rc}，已自动回滚/已停止），不再自动重试，需人工处置。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
-        "$webhook" || true
+      # #138: operator may have marked this run non-running during replay.
+      if [ "$(json_get "$json" status)" = "running" ]; then
+        set_status "$file" failed "$now"
+        append_event "$(printf '{"event":"failed","run_number":%s,"run_attempt":%s,"rc":%s,"at":%s}' \
+          "$snapshot_run" "$snapshot_attempt" "$rc" "$(json_quote "$now")")"
+        release_intents_lock
+        notify P1 \
+          "自动部署失败" \
+          "自动部署失败（rc=${rc}，已自动回滚/已停止），不再自动重试，需人工处置。repo=${repo} run=#${snapshot_run} sha=${git_sha}" \
+          "$webhook" || true
+      else
+        release_intents_lock
+      fi
       ;;
   esac
 }

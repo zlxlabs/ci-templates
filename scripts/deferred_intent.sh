@@ -2,13 +2,16 @@
 # Do not execute this file directly.
 #
 # sanitize_deploy_dir is the only definition of the deploy_dir stem in
-# script_ref. Rule: strip leading slashes; replace every char not in
-# [A-Za-z0-9._-] with _; append '-' and the first 8 hex chars of
-# sha256(original deploy_dir).
+# script_ref. Rule: strip leading slashes; under LC_ALL=C replace every
+# byte not in [A-Za-z0-9._-] with _; append '-' and the first 8 hex chars
+# of sha256(original deploy_dir). The C locale is fixed inside the function
+# so a UTF-8 SSH session and an env -i replay emit the same stem.
 # script_ref = pull_and_deploy.<stem>.r<run_number>a<run_attempt>.sh
 # so each intent binds an immutable script file and never overwrites another
 # intent's bytes. The caller must set D3_DEPLOY_SCRIPT; this file does not guess.
 sanitize_deploy_dir() {
+  # Byte scan. Character length changes between C.UTF-8 and env -i (C).
+  local LC_ALL=C
   local raw="${1-}" stripped c i sanitized digest
   stripped="$raw"
   while [ "${stripped#/}" != "$stripped" ]; do

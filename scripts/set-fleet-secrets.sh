@@ -6,16 +6,24 @@
 # CI_TEMPLATES_PAT：模板已不消费，默认不写；占位时设环境变量 CI_TEMPLATES_PAT。
 # TS_AUTHKEY：仅 hosted runner 消费（Connect to Tailscale）；默认 self 不写，
 # hosted 应急设环境变量 TS_AUTHKEY。
-# 用法: DEPLOY_HOST_IP='<host-ip>' scripts/set-fleet-secrets.sh <owner/repo> [ssh_key_path]
+# 用法: DEPLOY_HOST_IP='<host-ip>' scripts/set-fleet-secrets.sh <owner/repo> <ssh_key_path>
+# <ssh_key_path> 必填，必须是该服务/目标主机的专用部署私钥，禁止传个人通用私钥。
 set -euo pipefail
 
 INFISICAL_PROJECT_ID="b0467d60-36b6-49a2-858c-c2bb82cc633e"
 NEED_LOGIN="需要 INFISICAL_TOKEN 或 universal-auth 登录"
 
-REPO="${1:?用法: set-fleet-secrets.sh <owner/repo> [ssh_key_path]}"
+if [ "$#" -lt 2 ] || [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+  echo "用法: set-fleet-secrets.sh <owner/repo> <ssh_key_path>" >&2
+  exit 1
+fi
+REPO="$1"
 HOST_IP="${DEPLOY_HOST_IP:?缺少环境变量 DEPLOY_HOST_IP}"
-SSH_KEY="${2:-$HOME/.ssh/id_ed25519}"
-[ -f "$SSH_KEY" ] || { echo "✗ 找不到 SSH 私钥 $SSH_KEY" >&2; exit 1; }
+SSH_KEY="$2"
+if [ ! -f "$SSH_KEY" ] || [ ! -r "$SSH_KEY" ]; then
+  echo "✗ 找不到 SSH 私钥 $SSH_KEY" >&2
+  exit 1
+fi
 
 if [ -z "${INFISICAL_TOKEN:-}" ] && {
      [ -z "${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:-}" ] ||
