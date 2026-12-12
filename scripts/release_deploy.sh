@@ -666,12 +666,20 @@ do_release() {
     # rollback of a topology that was never last-good (#139). Refuse before the
     # image-set comparison reloads the manifests. No file-backup state machine.
     if [[ "${FILES_INSTALLED:-0}" -eq 1 ]]; then
-      local previous_files=0 previous_kind previous_rest
-      while IFS=$'\t' read -r previous_kind previous_rest || [[ -n "$previous_kind" ]]; do
-        [[ "$previous_kind" == "file" ]] && previous_files=$((previous_files + 1))
+      # Any path this release already wrote must have a file record to restore.
+      # One unrelated file record is not a backup of the other paths (#139).
+      local previous_kind prev_relpath prev_hash installed_path
+      local -a missing_paths=()
+      local -A prev_file_set=()
+      while IFS=$'\t' read -r previous_kind prev_relpath prev_hash || [[ -n "$previous_kind" ]]; do
+        [[ "$previous_kind" == "file" && -n "$prev_relpath" ]] && prev_file_set["$prev_relpath"]=1
       done < "$previous_manifest"
-      if [[ "$previous_files" -eq 0 ]]; then
-        log "rollback refused: current release installed managed files but last good manifest has no file records; manual intervention required, containers left as-is" >&2
+      for installed_path in "${INSTALLED_FILE_PATHS[@]+"${INSTALLED_FILE_PATHS[@]}"}"; do
+        [[ -n "$installed_path" ]] || continue
+        [[ -n "${prev_file_set[$installed_path]+x}" ]] || missing_paths+=("$installed_path")
+      done
+      if [[ "${#missing_paths[@]}" -gt 0 ]]; then
+        log "rollback refused: current release installed managed files but last good manifest has no file record for: ${missing_paths[*]}; manual intervention required, containers left as-is" >&2
         return 4
       fi
     fi

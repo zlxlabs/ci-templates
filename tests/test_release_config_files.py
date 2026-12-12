@@ -296,6 +296,42 @@ def test_installed_files_without_previous_file_records_refuse_pseudo_rollback(tm
     assert all("abc123456789" not in line for line in ups)
 
 
+def test_partial_previous_file_record_refuses_pseudo_rollback(tmp_path):
+    """One old file record does not cover a newly installed compose file."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    good = Path(env["STATE_DIR"]) / "last_good_release"
+    suffix = "file" + chr(9) + "nginx/nginx.conf" + chr(9) + ("ab" * 32) + chr(10)
+    good.write_text(good.read_text() + suffix)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nginx").mkdir(exist_ok=True)
+    compose = b"services:" + bytes([10]) + b"  frontend: {}" + bytes([10]) + b"  backend: {}" + bytes([10]) + b"# new packaged compose" + bytes([10])
+    manifest_path, tar_path = normalize_file_package(
+        tmp_path, "def567890123", compose, b"new conf" + bytes([10]),
+    )
+    env.update(
+        D3_RELEASE_TAG="def567890123",
+        RELEASE_MANIFEST=str(manifest_path),
+        RELEASE_FILES_TAR=str(tar_path),
+    )
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str((deploy / "nginx" / "nginx.conf").resolve()),
+        compose_file=tmp_path / "compose-env.log",
+    )
+    mock_curl(Path(env["CURL_BIN"]), "500")
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 4, out
+    refusal = next(line for line in out.splitlines() if "rollback refused:" in line)
+    assert "docker-compose.yml" in refusal
+    assert "nginx/nginx.conf" not in refusal
+    assert "rollback to" not in out
+    assert "result=restored" not in out
+    ups = [line for line in log.read_text().splitlines() if " up -d" in line]
+    assert len(ups) == 2, ups
+
+
 def test_previous_file_records_still_restore_and_report_healthy(tmp_path):
     """Control for the refusal above: a previous file record still restores."""
     env, log = base(tmp_path)

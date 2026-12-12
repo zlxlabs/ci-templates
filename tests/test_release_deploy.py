@@ -1927,13 +1927,8 @@ def test_promoted_sha_reentry_redeploys_when_running_image_differs(tmp_path):
     body = docker.read_text()
     marker = str(log) + ".redeployed"
     stale = (
-        'if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then\n'
-        '  if [ -f "' + marker + '" ]; then\n'
-        '    printf "frontend\\tfrontend:%s\\nbackend\\tbackend:%s\\n" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"\n'
-        '  else\n'
-        '    printf "frontend\\tstale-frontend:deadbeef\\nbackend\\tstale-backend:deadbeef\\n"\n'
-        '  fi\n'
-        '  exit 0\n'
+        'if [ "$1" = inspect ]; then\n'
+        '  if [ ! -f "' + marker + '" ]; then printf "sha256:stale\\n"; exit 0; fi\n'
         'fi\n'
         'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
         '  touch "' + marker + '"\n'
@@ -1958,11 +1953,8 @@ def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
     body = docker.read_text()
     marker = str(log) + ".redeployed"
     empty = (
-        'if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then\n'
-        '  if [ -f "' + marker + '" ]; then\n'
-        '    printf "frontend\\tfrontend:%s\\nbackend\\tbackend:%s\\n" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"\n'
-        '  fi\n'
-        '  exit 0\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n'
+        '  if [ ! -f "' + marker + '" ]; then exit 0; fi\n'
         'fi\n'
         'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
         '  touch "' + marker + '"\n'
@@ -1977,6 +1969,59 @@ def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
     assert "no running container" in out
     ups = [line for line in log.read_text().splitlines() if " up -d" in line]
     assert ups, log.read_text()
+
+
+def test_same_sha_exited_container_redeploys(tmp_path):
+    """An exited container with the right tag string is not a running release."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    marker = str(log) + ".marker"
+    extra = 'if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then\n  printf "frontend\tfrontend:%s\nbackend\tbackend:%s\n" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"\n  exit 0\nfi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [ ! -f "MARKER" ]; then exit 0; fi\nfi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n  touch "MARKER"\nfi\n'.replace("MARKER", marker)
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "no running container" in out
+    assert any(" up -d" in line for line in log.read_text().splitlines())
+
+
+def test_same_sha_mixed_replicas_redeploy(tmp_path):
+    """One stale replica is enough to refuse skip-forward."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    marker = str(log) + ".marker"
+    extra = 'if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [ ! -f "MARKER" ]; then\n    last="${@: -1}"\n    if [ "$last" = frontend ]; then printf "cid-frontend\ncid-stale\n"; exit 0; fi\n    printf "cid-backend\n"; exit 0\n  fi\nfi\nif [ "$1" = inspect ] && [ "$2" = cid-stale ]; then printf "sha256:stale\n"; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "MARKER"; fi\n'.replace("MARKER", marker)
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "running image mismatch" in out
+    assert "cid-stale" in out
+    assert any(" up -d" in line for line in log.read_text().splitlines())
+
+
+def test_same_sha_same_reference_different_image_id_redeploys(tmp_path):
+    """A matching tag string is not the image id the container is running."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    marker = str(log) + ".marker"
+    extra = 'if [ "$1" = inspect ]; then\n  if [ ! -f "MARKER" ]; then printf "sha256:other\n"; exit 0; fi\nfi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "MARKER"; fi\n'.replace("MARKER", marker)
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "running image mismatch" in out
+    assert "sha256:other" in out
+    assert any(" up -d" in line for line in log.read_text().splitlines())
 
 
 def test_promoted_sha_reentry_skips_forward_compose_and_oneshot(tmp_path):
@@ -2182,3 +2227,80 @@ def test_reconcile_evidence_format_and_ordering(tmp_path):
 
 
 
+
+def test_real_compose_warning_is_not_a_service_name(tmp_path):
+    """A real Compose rc=0 warning must not become a service name (#137)."""
+    import os
+    import shutil
+
+    docker = shutil.which("docker")
+    available = bool(docker) and subprocess.run(
+        [docker, "compose", "version"], capture_output=True
+    ).returncode == 0
+    if not available:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("GitHub Actions must provide a working Docker Compose")
+        pytest.skip("requires a working local Docker Compose")
+
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    compose = "\n".join([
+        "services:",
+        "  app:",
+        "    image: alpine:3.20",
+        "    environment:",
+        "      DEMO: ${UNSET_WARN_VAR}",
+        "  migrate:",
+        "    image: alpine:3.20",
+        "",
+    ])
+    (deploy / "compose.yml").write_text(compose)
+    text = SCRIPT.read_text()
+    start = text.index("compose_list_services() {")
+    depth = 0
+    end = start
+    for index, char in enumerate(text[start:], start):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    function = text[start:end]
+    runner = tmp_path / "list-services.sh"
+    runner.write_text(
+        "\n".join([
+            "#!/bin/bash",
+            "set -u -o pipefail",
+            'source "$RELEASE_FILES_LIB"',
+            "release_files_init",
+            "log() { printf '[release] %s\\n' \"$*\"; }",
+            'reconcile_docker() { "$DOCKER_BIN" "$@"; }',
+            'eval "$FUNCTION"',
+            'services="$(compose_list_services abc123456789)"',
+            "printf '%s\\n' \"$services\"",
+            "",
+        ])
+    )
+    runner.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(runner)],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": os.environ["PATH"],
+            "RELEASE_FILES_LIB": str(SCRIPT.with_name("release_files.sh")),
+            "FUNCTION": function,
+            "DEPLOY_DIR": str(deploy),
+            "DOCKER_BIN": docker,
+            "ENV_FILE": str(tmp_path / "missing.env"),
+            "RECONCILE_CMD_TIMEOUT": "30",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    services = [line for line in result.stdout.splitlines() if line and not line.startswith("[release]")]
+    assert sorted(services) == ["app", "migrate"], result.stdout
+    assert "UNSET_WARN_VAR" in result.stderr
+    assert "warning" in result.stderr.lower()
+    assert "UNSET_WARN_VAR" not in "\n".join(services)

@@ -12,8 +12,9 @@ release_files_init() {
   CURRENT_FILE_STAGE_FAILED=0
   ROLLBACK_CONFIG_FAILED=0
   # Survives load_manifest wiping FILE_PATHS, so the rollback guard can still
-  # see that this invocation already replaced a live managed file (#139).
+  # see exactly which paths this invocation already replaced (#139).
   FILES_INSTALLED=0
+  INSTALLED_FILE_PATHS=()
   declare -gA SEEN_FILE_PATHS=()
 }
 
@@ -238,6 +239,7 @@ install_release_files() {
     }
     MUTATED=1
     FILES_INSTALLED=1
+    INSTALLED_FILE_PATHS+=("$relpath")
     echo "[release][config-install] path=$relpath result=replaced"
     if ! is_compose_file_path "$relpath"; then REPLACED_FILE_PATHS+=("$relpath"); fi
   done
@@ -484,13 +486,15 @@ release_files_deploy_current() {
 }
 
 # last_good_release is a past success, not proof the host still runs it.
-# Skip only when every long-running service still matches the rendered image;
-# any doubt returns 1 and the caller redeploys (ci-templates#144).
+# Skip only when every long-running service has a running container whose
+# image id is the id Compose renders for it. Exited containers and a matching
+# tag string do not count; every replica is checked (ci-templates#144).
 release_running_images_match() {
   local tag="$D3_RELEASE_TAG" compose_args=(compose) services_output="" config_json=""
-  local ps_output="" config_rc=0 ps_rc=0 model_rc=0 svc rendered
-  local -A oneshot_svc=() service_images_map=()
-  local non_oneshot=() map_svc map_img saw_running=0
+  local config_rc=0 model_rc=0 ps_rc=0 inspect_rc=0 svc rendered svc_expected_id
+  local cid cid_image_id cids_output="" ref expected_id i saw=0
+  local -A oneshot_svc=() expected_id_by_ref=()
+  local non_oneshot=() cids=()
   compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
@@ -507,36 +511,62 @@ release_running_images_match() {
     log "same-SHA running-image check has no long-running service; redeploying" >&2
     return 1
   fi
-  ps_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" ps -a --format '{{.Service}}	{{.Image}}')" || ps_rc=$?
-  if (( ps_rc != 0 )); then
-    log "same-SHA running-image check could not list service images; redeploying" >&2
-    return 1
-  fi
-  while IFS=$'\t' read -r map_svc map_img; do
-    [[ -n "$map_svc" && -n "$map_img" ]] || continue
-    service_images_map["$map_svc"]="$map_img"
-    saw_running=1
-  done <<< "$ps_output"
-  if (( saw_running == 0 )); then
-    log "same-SHA running-image check found no running container; redeploying" >&2
-    return 1
-  fi
+  for ((i = 0; i < ${#IMAGE_NAMES[@]}; i++)); do
+    ref="${IMAGE_REFS[$i]}:${tag}"
+    expected_id=""
+    inspect_rc=0
+    expected_id="$("$DOCKER_BIN" image inspect "$ref" --format '{{.Id}}')" || inspect_rc=$?
+    if (( inspect_rc != 0 )) || [[ -z "$expected_id" ]]; then
+      log "same-SHA running-image check could not inspect ${ref}; redeploying" >&2
+      return 1
+    fi
+    expected_id_by_ref["${IMAGE_NAMES[$i]}:${tag}"]="$expected_id"
+    expected_id_by_ref["$ref"]="$expected_id"
+  done
   config_json="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --format json)" || model_rc=$?
   if (( model_rc != 0 )); then
     log "same-SHA running-image check could not render the compose model; redeploying" >&2
     return 1
   fi
   for svc in "${non_oneshot[@]}"; do
-    [[ -n "${service_images_map[$svc]:-}" ]] || {
-      log "same-SHA service ${svc} has no running image; redeploying" >&2
-      return 1
-    }
     rendered="$(rendered_service_image "$config_json" "$svc")" || {
       log "same-SHA running-image check could not render ${svc}; redeploying" >&2
       return 1
     }
-    if [[ "$rendered" != "${service_images_map[$svc]}" ]]; then
-      log "same-SHA running image mismatch for ${svc}: expected ${rendered}, running ${service_images_map[$svc]}; redeploying" >&2
+    if [[ -n "${expected_id_by_ref[$rendered]+x}" ]]; then
+      svc_expected_id="${expected_id_by_ref[$rendered]}"
+    else
+      svc_expected_id=""
+      inspect_rc=0
+      svc_expected_id="$("$DOCKER_BIN" image inspect "$rendered" --format '{{.Id}}')" || inspect_rc=$?
+      if (( inspect_rc != 0 )) || [[ -z "$svc_expected_id" ]]; then
+        log "same-SHA running-image check could not inspect rendered ${rendered} for ${svc}; redeploying" >&2
+        return 1
+      fi
+    fi
+    cids_output=""
+    ps_rc=0
+    cids_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" ps -q --status running "$svc")" || ps_rc=$?
+    if (( ps_rc != 0 )); then
+      log "same-SHA running-image check could not list running containers for ${svc}; redeploying" >&2
+      return 1
+    fi
+    cids=()
+    if [[ -n "$cids_output" ]]; then readarray -t cids <<< "$cids_output"; fi
+    saw=0
+    for cid in "${cids[@]+"${cids[@]}"}"; do
+      [[ -n "$cid" ]] || continue
+      saw=1
+      cid_image_id=""
+      inspect_rc=0
+      cid_image_id="$("$DOCKER_BIN" inspect "$cid" --format '{{.Image}}')" || inspect_rc=$?
+      if (( inspect_rc != 0 )) || [[ "$cid_image_id" != "$svc_expected_id" ]]; then
+        log "same-SHA running image mismatch for ${svc}: expected ${rendered} id=${svc_expected_id}, container ${cid} id=${cid_image_id:-inspect-failed}; redeploying" >&2
+        return 1
+      fi
+    done
+    if (( saw == 0 )); then
+      log "same-SHA service ${svc} has no running container; redeploying" >&2
       return 1
     fi
   done
@@ -545,8 +575,9 @@ release_running_images_match() {
 
 release_files_skip_forward() {
   [[ "$CURRENT_FILE_STAGE_FAILED" -eq 0 ]] || return 1
-  release_running_images_match || return 1
   local relpath
+  # A tampered compose file must fail here, before it is rendered into the
+  # service model the running-image check trusts.
   for relpath in "${FILE_PATHS[@]}"; do
     if ! is_compose_file_path "$relpath"; then
       if ! verify_live_files; then
@@ -557,9 +588,12 @@ release_files_skip_forward() {
       return 1
     fi
   done
-  if verify_live_files; then return 0; fi
-  log "same-SHA live release files mismatched; skip-forward is forbidden, redeploying"
-  return 1
+  if ! verify_live_files; then
+    log "same-SHA live release files mismatched; skip-forward is forbidden, redeploying"
+    return 1
+  fi
+  release_running_images_match || return 1
+  return 0
 }
 
 release_files_post_probe() { verify_live_files; }

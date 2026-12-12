@@ -174,12 +174,7 @@ fail-loud，但「不碰 live」只对改 live 之前的失败成立，按失败
   核对运行中的长期服务：镜像与本次渲染结果一致才跳过前向部署、只做对账；没有
   运行中容器，或容器还在跑别的镜像，就回落正常的 `compose up` 加探针（两条 lane
   同一条规则）。live 受管文件与 manifest 不符同样禁止 skip-forward。
-- 本次发布已经把受管文件写到主机，而上一份 `last_good` manifest 没有任何
-  `file` 记录时，拒绝伪回滚并返回 `rc=4`（与镜像集变化的「需人工介入」相同）：
-  不存在可恢复的旧字节，不能拿已被覆盖的新 compose 去 `compose up` 旧镜像再报
-  healthy。上一份发布自己带了 file 记录时，回滚仍恢复那些字节。本次发布没有
-  安装任何受管文件（旧 manifest 也没有 file 记录）时，文件侧仍是
-  `skipped-no-file-records`，只回滚镜像。
+- 本次发布已经把受管文件写到主机，而上一份 `last_good` manifest 缺少本次已写入主机的任一受管文件的 `file` 记录时，拒绝伪回滚并返回 `rc=4`（与镜像集变化的「需人工介入」相同）。旧 manifest 一条记录都没有、或只记了其中一部分（例如只有 `config/a.conf`，没有这次新纳管的 `docker-compose.yml`）都算：缺的那些路径没有可恢复的旧字节，不能拿已被覆盖的新文件去 `compose up` 旧镜像再报 healthy。上一份发布带齐了本次写入的每一个路径时，回滚仍恢复那些字节。本次发布没有安装任何受管文件时，文件侧仍是 `skipped-no-file-records`，只回滚镜像。
 
 **主机前置**：声明文件的父目录必须对 `ssh_user` 可写（安装是同目录 `mv`，不 chmod、
 不 sudo，不可写时 fail-loud 打 `result=not-writable`）。不满足就不要把该路径写进

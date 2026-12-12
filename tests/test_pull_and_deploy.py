@@ -2199,6 +2199,70 @@ def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
     assert "health probe OK" in out
 
 
+def test_pruned_tag_with_drifted_container_redeploys_after_pull(tmp_path):
+    """Pulling a pruned tag back does not skip a container on another image id."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    log = Path(env["DOCKER_LOG"])
+    pulled = tmp_path / "pulled"
+    redeployed = tmp_path / "redeployed"
+    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'app\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then printf \'cid-app\\n\'; exit 0; fi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  [ -e "PULLED" ] || exit 1\n  printf \'sha256:new\\n\'; exit 0\nfi\nif [ "$1" = inspect ] && [ "$2" = cid-app ]; then\n  if [ -e "UP" ]; then printf \'sha256:new\\n\'; else printf \'sha256:old\\n\'; fi\n  exit 0\nfi\nif [ "$1" = pull ]; then touch "PULLED"; exit 0; fi\nif [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
+    _write_exec(Path(env["DOCKER_BIN"]), script)
+    env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "image mismatch" in out
+    assert "compose up -d" in log.read_text()
+    assert "skip forward deploy" not in out
+
+
+def test_missing_sibling_service_redeploys_even_if_one_container_matches(tmp_path):
+    """web on the right image does not cover a worker with no running container."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    log = Path(env["DOCKER_LOG"])
+    pulled = tmp_path / "pulled"
+    redeployed = tmp_path / "redeployed"
+    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'web\\nworker\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [ -e "UP" ]; then printf \'cid-web\\ncid-worker\\n\'; exit 0; fi\n  case " $* " in\n    *" worker"*) exit 0 ;;\n    *) printf \'cid-web\\n\'; exit 0 ;;\n  esac\nfi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  printf \'sha256:expected\\n\'; exit 0\nfi\nif [ "$1" = inspect ]; then printf \'sha256:expected\\n\'; exit 0; fi\nif [ "$1" = pull ] || [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
+    _write_exec(Path(env["DOCKER_BIN"]), script)
+    env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "worker has no running container" in out
+    assert "compose up -d" in log.read_text()
+
+
+def test_running_sidecar_does_not_force_redeploy(tmp_path):
+    """A running redis sidecar on its own image stays on the skip path."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    log = Path(env["DOCKER_LOG"])
+    pulled = tmp_path / "pulled"
+    redeployed = tmp_path / "redeployed"
+    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then\n  printf \'%s\\n\' \'{"services":{"app":{"image":"registry.example.com/ns/demo:abc1234"},"redis":{"image":"redis:7-alpine"}}}\'\n  exit 0\nfi\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'app\\nredis\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [[ " $* " == *" app "* && " $* " == *" redis "* ]]; then printf \'cid-app\\ncid-redis\\n\'; exit 0; fi\n  if [[ " $* " == *" redis "* ]]; then printf \'cid-redis\\n\'; exit 0; fi\n  printf \'cid-app\\n\'; exit 0\nfi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  if [[ "$*" == *"redis:7-alpine"* ]]; then printf \'sha256:redis\\n\'; exit 0; fi\n  printf \'sha256:expected\\n\'; exit 0\nfi\nif [ "$1" = inspect ] && [ "$2" = cid-redis ]; then printf \'sha256:redis\\n\'; exit 0; fi\nif [ "$1" = inspect ]; then printf \'sha256:expected\\n\'; exit 0; fi\nif [ "$1" = pull ] || [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
+    _write_exec(Path(env["DOCKER_BIN"]), script)
+    env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "skip forward deploy" in out
+    assert " up -d" not in log.read_text()
+
+
 def test_promoted_sha_reentry_skips_forward_and_reconciles_only(tmp_path):
     """255 重放时 last_good_tag 已是本次 GIT_SHA：跳过 deploy_tag / 探针，只对账。"""
     mock_dir = tmp_path / "bin"
@@ -2299,9 +2363,11 @@ def test_promoted_sha_reentry_pulls_missing_sha_before_reconcile(tmp_path):
         i for i, call in enumerate(docker_calls)
         if call.startswith("image inspect registry.example.com/ns/demo:abc1234 --format {{.Id}}")
     ]
-    assert len(pull_indexes) == len(reconcile_indexes) == 1, docker_calls
+    assert len(pull_indexes) == 1, docker_calls
     assert len(precheck_indexes) == 2, docker_calls
-    assert precheck_indexes[0] < pull_indexes[0] < precheck_indexes[1] < reconcile_indexes[0], docker_calls
+    # One inspect is the running check after the pull; reconcile repeats it.
+    assert len(reconcile_indexes) == 2, docker_calls
+    assert precheck_indexes[0] < pull_indexes[0] < reconcile_indexes[0] < precheck_indexes[1] < reconcile_indexes[1], docker_calls
 
 
 def test_promoted_sha_reentry_pull_failure_is_not_success(tmp_path):

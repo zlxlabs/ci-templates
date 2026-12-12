@@ -601,15 +601,23 @@ reconcile_deployed_image() {
   return 0
 }
 
-# last_good_tag is a past success. Skip only when a long-running container
-# still runs this SHA's image id; otherwise the caller deploys (ci-templates#144).
+# last_good_tag is a past success. Skip only when every long-running service
+# still has a running container on the image it should have (ci-templates#144).
+# One matching container does not cover a missing sibling, and a third-party
+# sidecar is not required to run this release's image.
 running_release_matches_expected() {
-  local expected_id="" services_output="" compose_output="" config_rc=0 compose_rc=0
-  local all_svc container_id image_id inspect_rc=0 saw_running=0
-  local -a non_oneshot_services=()
-  local why=""
+  local expected_id="" services_output="" config_json="" class_output=""
+  local config_rc=0 json_rc=0 class_rc=0 ps_rc=0 side_rc=0 saw=0
+  local all_svc svc container_id image_id cids_output="" rendered="" side_id=""
+  local class_svc class_kind class_image classified=0
+  local -a non_oneshot_services=() target_services=() sidecar_services=()
+  local -A is_target=() rendered_image=()
+
   services_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services)" || config_rc=$?
-  if [ "$config_rc" -ne 0 ]; then why="could not list services"; fi
+  if [ "$config_rc" -ne 0 ]; then
+    log "same-SHA running-image check: could not list services; redeploying"
+    return 1
+  fi
   while IFS= read -r all_svc; do
     [ -n "$all_svc" ] || continue
     case " $ONESHOT_SERVICES " in
@@ -617,32 +625,114 @@ running_release_matches_expected() {
       *) non_oneshot_services+=("$all_svc") ;;
     esac
   done <<< "$services_output"
-  if [ -z "$why" ] && [ "${#non_oneshot_services[@]}" -eq 0 ]; then why="no long-running service"; fi
-  # Caller already proved the tag exists locally; compare the running ids.
-  if [ -z "$why" ] && ! expected_id="$("$DOCKER_BIN" image inspect --format '{{.Id}}' "${ACR_IMAGE}:${GIT_SHA}")"; then
-    why="expected image disappeared"
+  if [ "${#non_oneshot_services[@]}" -eq 0 ]; then
+    log "same-SHA running-image check: no long-running service; redeploying"
+    return 1
   fi
-  if [ -z "$why" ] && [ -z "$expected_id" ]; then why="expected image id is empty"; fi
-  if [ -z "$why" ]; then
-    compose_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running "${non_oneshot_services[@]}")" || compose_rc=$?
-    if [ "$compose_rc" -ne 0 ]; then why="could not list containers"; fi
+  if ! expected_id="$("$DOCKER_BIN" image inspect "${ACR_IMAGE}:${GIT_SHA}" --format '{{.Id}}')"; then
+    log "same-SHA running-image check: expected image disappeared; redeploying"
+    return 1
   fi
-  if [ -z "$why" ]; then
+  [ -n "$expected_id" ] || {
+    log "same-SHA running-image check: expected image id is empty; redeploying"
+    return 1
+  }
+
+  # A stand-in with no rendered model, or no python3, keeps the old reading:
+  # every non-oneshot service is part of this release. A real model splits
+  # third-party sidecars (redis, postgres) from the image this SHA built.
+  config_json="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --format json 2>/dev/null)" || json_rc=$?
+  if [ "$json_rc" -eq 0 ] && [ -n "$config_json" ] && command -v python3 >/dev/null 2>&1; then
+    class_output="$(
+      IMAGE_NAME="$IMAGE_NAME" ACR_IMAGE="$ACR_IMAGE" GIT_SHA="$GIT_SHA" \
+      SERVICES="$(printf '%s\n' "${non_oneshot_services[@]}")" \
+      python3 -c '
+import json, os, sys
+payload = json.load(sys.stdin)
+services = [item for item in os.environ["SERVICES"].split("\n") if item]
+image_name = os.environ["IMAGE_NAME"]
+acr = os.environ["ACR_IMAGE"]
+sha = os.environ["GIT_SHA"]
+exact = {f"{image_name}:latest", f"{image_name}:{sha}", f"{acr}:latest", f"{acr}:{sha}"}
+prefixes = (f"{image_name}:", f"{acr}:")
+for svc in services:
+    image = payload["services"][svc]["image"]
+    if not isinstance(image, str) or not image:
+        sys.exit(1)
+    kind = "target" if image in exact or image.startswith(prefixes) else "sidecar"
+    sys.stdout.write(f"{svc}\t{kind}\t{image}\n")
+' <<<"$config_json"
+    )" || class_rc=$?
+  fi
+  if [ "$class_rc" -eq 0 ] && [ -n "$class_output" ]; then
+    while IFS=$'\t' read -r class_svc class_kind class_image; do
+      [ -n "$class_svc" ] || continue
+      rendered_image["$class_svc"]="$class_image"
+      if [ "$class_kind" = target ]; then
+        is_target["$class_svc"]=1
+        target_services+=("$class_svc")
+      else
+        sidecar_services+=("$class_svc")
+      fi
+    done <<< "$class_output"
+  fi
+  classified=$(( ${#target_services[@]} + ${#sidecar_services[@]} ))
+  if [ "$classified" -ne "${#non_oneshot_services[@]}" ]; then
+    target_services=("${non_oneshot_services[@]}")
+    sidecar_services=()
+    is_target=()
+    for svc in "${target_services[@]}"; do is_target["$svc"]=1; done
+  fi
+  if [ "${#target_services[@]}" -eq 0 ]; then
+    log "same-SHA running-image check: no target service; redeploying"
+    return 1
+  fi
+
+  for svc in "${non_oneshot_services[@]}"; do
+    cids_output=""
+    ps_rc=0
+    cids_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running "$svc")" || ps_rc=$?
+    if [ "$ps_rc" -ne 0 ]; then
+      log "same-SHA running-image check: could not list containers for ${svc}; redeploying"
+      return 1
+    fi
+    saw=0
     while IFS= read -r container_id; do
       [ -n "$container_id" ] || continue
-      saw_running=1
-      image_id=""
-      if image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
-        [ "$image_id" = "$expected_id" ] || why="image mismatch expected ${expected_id}, container ${container_id} has ${image_id}"
+      saw=1
+      if [ -n "${is_target[$svc]+x}" ]; then
+        if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
+          log "same-SHA running-image check: container ${container_id} inspect failed; redeploying"
+          return 1
+        fi
+        if [ "$image_id" != "$expected_id" ]; then
+          log "same-SHA running-image check: image mismatch expected ${expected_id}, container ${container_id} has ${image_id}; redeploying"
+          return 1
+        fi
       else
-        inspect_rc=$?
-        why="container ${container_id} inspect failed (rc=${inspect_rc})"
+        rendered="${rendered_image[$svc]:-}"
+        side_id=""
+        side_rc=0
+        if [ -n "$rendered" ]; then
+          side_id="$("$DOCKER_BIN" image inspect "$rendered" --format '{{.Id}}' 2>/dev/null)" || side_rc=$?
+        fi
+        if [ "$side_rc" -eq 0 ] && [ -n "$side_id" ]; then
+          if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
+            log "same-SHA running-image check: container ${container_id} inspect failed; redeploying"
+            return 1
+          fi
+          if [ "$image_id" != "$side_id" ]; then
+            log "same-SHA running-image check: sidecar ${svc} image mismatch; redeploying"
+            return 1
+          fi
+        fi
       fi
-      [ -z "$why" ] || break
-    done <<< "$compose_output"
-    if [ -z "$why" ] && [ "$saw_running" -ne 1 ]; then why="no running container"; fi
-  fi
-  [ -z "$why" ] || { log "same-SHA running-image check: ${why}; redeploying"; return 1; }
+    done <<< "$cids_output"
+    if [ "$saw" -ne 1 ]; then
+      log "same-SHA running-image check: service ${svc} has no running container; redeploying"
+      return 1
+    fi
+  done
   return 0
 }
 
@@ -711,9 +801,9 @@ do_deploy() {
 
   if [ "$prev_good" = "$GIT_SHA" ]; then
     local expected_ref="$ACR_IMAGE:$GIT_SHA" present_rc=0
-    # rc captured so set -e cannot turn a missing tag into a script exit. A
-    # pruned tag keeps the pull-then-reconcile repair; a present tag must
-    # match the running image before the deploy is skipped (#144).
+    # rc captured so set -e cannot turn a missing tag into a script exit.
+    # Pulling a pruned tag back is not evidence the containers run it: the
+    # running check always happens after the tag is local again (#144).
     "$DOCKER_BIN" image inspect --format '{{.Id}}' "$expected_ref" >/dev/null 2>&1 || present_rc=$?
     if [ "$present_rc" -ne 0 ]; then
       pull_image "$expected_ref" || deploy_rc=$?
@@ -724,7 +814,7 @@ do_deploy() {
         return "$deploy_rc"
       fi
     fi
-    if [ "$present_rc" -ne 0 ] || running_release_matches_expected; then
+    if running_release_matches_expected; then
       log "this SHA already in last_good_tag; skip forward deploy; reconcile only"
       # deploy_tag() normally creates the "${IMAGE_NAME}:latest" alias before
       # reconcile; restore it here so reconcile's latest==expected assertion

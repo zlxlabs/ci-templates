@@ -64,6 +64,7 @@ if [ "$1" = image ] && [ "$2" = inspect ]; then
     exit 0
   fi
 fi
+if [ "$1" = pull ]; then exit 0; fi
 if [ "$1" = tag ] && [ "$2" = "{SHA_REF}" ] && [ "$3" = "{LATEST_REF}" ]; then
   [ "{fail_tag}" = 1 ] && exit 7
   touch "{latest_marker}"

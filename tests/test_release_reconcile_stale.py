@@ -77,12 +77,23 @@ def test_same_sha_rerun_redeploys_when_long_running_service_image_is_old_tag(tmp
     good.mkdir(parents=True)
     (good / "last_good_release").write_text("def567890123\n" + manifest_path.read_text())
     _replay_compose_ps_bytes(Path(env["DOCKER_BIN"]), log, _COMPOSE_PS_OLD_TAG)
+    docker = Path(env["DOCKER_BIN"])
+    marker = str(log) + ".id-drift-cleared"
+    drifted = (
+        'if [ "$1" = inspect ]; then\n'
+        '  if [ ! -f "' + marker + '" ]; then printf "sha256:not-the-release\\n"; exit 0; fi\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d"* ]]; then\n'
+        '  touch "' + marker + '"\n'
+        'fi\n'
+    )
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + drifted, 1))
 
     result = run(env)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert "running image mismatch" in out
-    assert "backend:abc123456789" in out
+    assert "sha256:not-the-release" in out
     assert "not referenced by any non-oneshot service" not in out
     assert "REDEPLOYED" in log.read_text()
 
