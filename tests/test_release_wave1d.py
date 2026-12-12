@@ -337,3 +337,57 @@ def test_rc1_on_unmutated_missing_tar_does_not_set_rollback_unhealthy_while_muta
     wf_out2 = _classify_workflow_rc(tmp_path, res2.returncode)
     assert wf_out2.get("deploy_rc") == "4"
     assert wf_out2.get("rollback_unhealthy") == "true"
+
+
+def test_mode_only_change_reinstalls_at_new_mode_and_force_recreates_bound_service(tmp_path):
+    """A release that only flips a managed file's mode (sha256 unchanged) must still
+    reinstall it at the new mode and force-recreate the service that bind mounts it.
+
+    Otherwise the running container keeps a bind mount to the pre-recreate inode and
+    the mode change never reaches it (ci-templates#163 correctness-mode-only).
+    """
+    conf = b"worker_processes 1;\n"
+    root, env, log, deploy, out1 = _deploy_managed_v1(
+        tmp_path,
+        "mode-only",
+        [("docker-compose.yml", COMPOSE_V1, 0o644), ("nginx/nginx.conf", conf, 0o644)],
+        "nginx/nginx.conf",
+    )
+    live_conf = deploy / "nginx" / "nginx.conf"
+    assert stat.S_IMODE(live_conf.stat().st_mode) == 0o644
+    assert "[release][config-install] path=nginx/nginx.conf result=replaced" in out1
+
+    # Same bytes, only the declared mode changes: the file record differs in column 4.
+    m2, t2 = _normalize_release_files(root, "def567890123", [
+        ("docker-compose.yml", COMPOSE_V1, 0o644),
+        ("nginx/nginx.conf", conf, 0o755),
+    ])
+
+    def conf_record(tag):
+        manifest = root / f"{tag}.manifest"
+        line = next(
+            entry for entry in manifest.read_text().splitlines()
+            if entry.startswith("file\tnginx/nginx.conf\t")
+        )
+        return line.split("\t")
+
+    v1_record, v2_record = conf_record("abc123456789"), conf_record("def567890123")
+    assert v1_record[2] == v2_record[2], (v1_record, v2_record)
+    assert (v1_record[3], v2_record[3]) == ("0644", "0755")
+
+    env.update(D3_RELEASE_TAG="def567890123", RELEASE_MANIFEST=str(m2), RELEASE_FILES_TAR=str(t2))
+    log.write_text("")
+
+    res = run(env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert live_conf.read_bytes() == conf
+    assert stat.S_IMODE(live_conf.stat().st_mode) == 0o755
+    assert "[release][config-install] path=nginx/nginx.conf result=replaced" in out
+    forced = [
+        line for line in log.read_text().splitlines()
+        if " up -d" in line and "--force-recreate" in line
+    ]
+    assert len(forced) == 1, (forced, out)
+    assert "--force-recreate frontend" in forced[0]
+    assert "backend" not in forced[0].split("--force-recreate", 1)[1]
