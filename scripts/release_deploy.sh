@@ -134,6 +134,8 @@ LOCK_FD=9
 STAGING_PREFIX="$STATE_DIR/.release-${D3_RELEASE_TAG}-$$"
 PENDING_SIGNAL=""
 ROLLBACK_MODE=0
+# 1 only while the same-SHA recovery redeploy runs: excludes oneshot services.
+SAME_SHA_RECOVERY=0
 CURRENT_STAGED=0
 MUTATED=0
 
@@ -411,6 +413,11 @@ reconcile_release_images() {
   local map_svc map_img
   while IFS=$'\t' read -r map_svc map_img; do
     [[ -n "$map_svc" && -n "$map_img" ]] || continue
+    if [[ -n "${service_images_map[$map_svc]+x}" && "${service_images_map[$map_svc]}" != "$map_img" ]]; then
+      # Replicas of one service on different images: no row may silently win.
+      echo "::error::release image reconcile service ${map_svc} reports replicas on different images (${service_images_map[$map_svc]} and ${map_img}); last_good_release has already been promoted to this SHA; this step does not trigger automatic rollback — manual host verification required" >&2
+      return 1
+    fi
     service_images_map["$map_svc"]="$map_img"
   done <<< "$service_ps_output"
 
@@ -510,7 +517,7 @@ reconcile_release_images() {
       continue
     fi
 
-    if [[ "$matched_running" -eq 1 ]]; then
+    if [[ "$matched_running" -eq 1 && -z "$mismatch_details" ]]; then
       echo "::notice::release image reconcile passed for ${image_name}: expected_id=${expected_id}"
       continue
     fi
@@ -630,12 +637,24 @@ do_release() {
     [[ "$previous_sha" =~ ^[0-9a-f]{12}$ ]] || previous_sha=""
   fi
 
-  if [[ "$previous_sha" == "$D3_RELEASE_TAG" ]] && release_files_skip_forward; then
-    log "this SHA already in last_good_release; skip forward deploy; reconcile only"
-    return 0
+  local skip_rc=0
+  if [[ "$previous_sha" == "$D3_RELEASE_TAG" ]]; then
+    release_files_skip_forward || skip_rc=$?
+    if (( skip_rc == 124 )); then
+      log "same-SHA running-image check timed out; refusing an unbounded redeploy" >&2
+      return 1
+    fi
+    if (( skip_rc == 0 )); then
+      log "this SHA already in last_good_release; skip forward deploy; reconcile only"
+      return 0
+    fi
+    # Same-SHA recovery: the SHA already passed its probes, so its oneshot
+    # services already ran. Never replay them on the recovery redeploy.
+    SAME_SHA_RECOVERY=1
   fi
 
   release_files_deploy_current || current_rc=$?
+  SAME_SHA_RECOVERY=0
   if (( current_rc != 0 )) || [[ -n "$PENDING_SIGNAL" ]]; then
     log "new release failed before health gate"
   else

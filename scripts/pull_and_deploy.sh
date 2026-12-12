@@ -24,10 +24,8 @@ INTENT_FILE_ENABLED="${INTENT_FILE_ENABLED:-}"  # opt-in deferred intent; true =
 PULL_RETRIES="${PULL_RETRIES:-6}"
 PULL_RETRY_DELAY="${PULL_RETRY_DELAY:-10}"  # base seconds; backoff = delay * attempt
 
-# opt-in 本地网络 registry 镜像全路径(如 host:port/namespace/image);留空(默认)=
-# 禁用,pull_image() 退化为改动前的纯 ACR 单路径,行为逐字节不变。不是 caller 可传
-# 的 workflow input——由 build-deploy.yml 的 deploy 步骤按 LOCAL_REGISTRY(若非空)
-# 现场拼出,与 ACR_IMAGE 的组装方式完全对称。
+# opt-in 本地网络 registry 镜像全路径(host:port/namespace/image);留空=禁用,退化为纯 ACR
+# 单路径。不是 caller input:由 build-deploy.yml 按 LOCAL_REGISTRY 现场拼出。
 LOCAL_IMAGE="${LOCAL_IMAGE:-}"
 LOCAL_PULL_RETRIES="${LOCAL_PULL_RETRIES:-2}"
 LOCAL_PULL_RETRY_DELAY="${LOCAL_PULL_RETRY_DELAY:-1}"  # base seconds; backoff = delay * attempt
@@ -42,6 +40,8 @@ EVIDENCE_TIMEOUT="${EVIDENCE_TIMEOUT:-20}"           # per-evidence-command time
 RECONCILE_CMD_TIMEOUT="${RECONCILE_CMD_TIMEOUT:-60}" # per docker/compose call during reconcile
 ONESHOT_SERVICES="${ONESHOT_SERVICES:-}"
 ROLLBACK_MODE=0
+# 1 only while a same-SHA recovery redeploy runs: excludes ONESHOT_SERVICES.
+SAME_SHA_RECOVERY=0
 
 # optional test/observability hooks
 DEPLOY_EVENT_LOG="${DEPLOY_EVENT_LOG:-}"
@@ -55,9 +55,8 @@ DEPLOY_OUTCOME=""
 IMAGE_ID=""
 IMAGE_DIGEST=""
 # 本地 registry 回退可见性(issue #87):本次回执描述的镜像,最近一次 pull_image()
-# 实际从哪条链路拿到——local=本地拉取并 retag 成功;acr=未走本地路径(未配
-# LOCAL_IMAGE / ref 带 digest);acr-fallback=配了本地但拉取失败改走 ACR。发生
-# 回滚时回执描述的是回滚镜像,故取回滚那一次 pull 的来源。
+# 的来源——local=本地拉取并 retag 成功;acr=未走本地路径;acr-fallback=配了本地但
+# 失败改走 ACR。回滚时回执描述回滚镜像,取回滚那一次 pull 的来源。
 IMAGE_SOURCE="acr"
 PROBE_STATUS="skipped"
 PROBE_FINAL_CODE=""
@@ -213,16 +212,11 @@ if ! is_positive_integer "$RECONCILE_CMD_TIMEOUT"; then
 fi
 
 # --- local registry input validation (opt-in; only runs when LOCAL_IMAGE is set) ---
-# 校验 LOCAL_IMAGE 的 host[:port] 前缀部分(第一个 "/" 之前),拒绝协议前缀
-# (http://)、凭据(user:pass@host)、多余路径——这些一旦混进镜像引用,会连同下面
-# 的 docker pull/tag 命令行和 log 一起被打进部署日志,凭据因此发生泄漏。
-# 错误信息里绝不回显原值,只说期望格式,否则校验本身就成了泄漏点。
-#
-# 首尾字符必须是字母/数字(OCR round-2 finding #7,high):不锚定首字符的话,
-# 形如 "--evil-flag"(不含 "/")的值能通过 `[A-Za-z0-9.-]+`,而
-# `"$DOCKER_BIN" pull "${LOCAL_IMAGE}:${tag}"` 会把它解析成
-# `docker pull --evil-flag:tag`——docker CLI 把它当 flag 而不是镜像名,是真实的
-# CLI flag 注入面。与 scripts/push_to_acr.sh 里同一个正则同步修。
+# 只校验 host[:port] 前缀(第一个 "/" 之前),拒绝协议前缀、凭据、多余路径:它们混进
+# 镜像引用会被下面的 docker pull/tag 命令行和 log 带出;错误信息绝不回显原值。
+# 首字符锚定字母/数字:否则 "--evil-flag"(不含 "/")能通过 `[A-Za-z0-9.-]+`,而
+# `docker pull --evil-flag:tag` 把值当 flag —— 真实的 CLI flag 注入面,与
+# scripts/push_to_acr.sh 同一正则同步修。
 is_valid_registry_host() {
   [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?$ ]]
 }
@@ -233,20 +227,12 @@ if [ -n "$LOCAL_IMAGE" ]; then
     log "LOCAL_IMAGE has an invalid registry host — expected host[:port] with no scheme prefix, credentials, or path"
     exit 1
   fi
-  # LOCAL_PULL_RETRIES=0 会让本地路径的 while 循环一次都不执行 —— 表现和"本地
-  # registry 不可达"完全一样:每次都静默回退 ACR,而没有任何信号说明新链路根本
-  # 没生效。这正是要防的静默降级,必须是显式配置错误,不能被 bash 算术悄悄当 0
-  # 处理后伪装成"永远走 ACR 兜底"。
+  # 0 会让本地 while 循环一次都不执行,静默退化成纯 ACR 兜底且无任何信号。
   if ! is_positive_integer "$LOCAL_PULL_RETRIES"; then
     log "LOCAL_PULL_RETRIES must be a positive integer, got: ${LOCAL_PULL_RETRIES}"
     exit 1
   fi
-  # 上限同样是防静默降级的另一半(OCR round-3 finding #3):这条快速路径存在的
-  # 唯一理由就是"本地是同网段直连,预算必须远小于 ACR 的 150s"——不设上限的话,
-  # 一次误配置(比如抄错成三位数)就会让"本地优先"在实际效果上退化成"本地几乎
-  # 总是先拖住部署很久才轮到 ACR",违背这条快速路径本身的设计意图。上限选取
-  # 与 push_to_acr.sh 的 PUSH_MAX_ATTEMPTS(<=3)同精神:给个足够宽松、但确实
-  # 挡住"整数量级"误配置的硬顶。
+  # 上限防"整数量级"误配置把本地优先拖成慢路径,与 push_to_acr.sh 的 <=3 同精神。
   if [ "$LOCAL_PULL_RETRIES" -gt 5 ]; then
     log "LOCAL_PULL_RETRIES must not exceed 5, got: ${LOCAL_PULL_RETRIES}"
     exit 1
@@ -261,10 +247,9 @@ if [ -n "$LOCAL_IMAGE" ]; then
   fi
 fi
 
-# Pull retry. PULL_RETRIES defaults to 6 (150s linear backoff) because n305
-# saw clustered 20% ACR connect failures that a 3-try/30s budget did not cover.
-# LOCAL_IMAGE, when set, gets 2 fast tries then the same ACR budget; retag
-# keeps the canonical ACR_IMAGE:tag name.
+# Pull retry. PULL_RETRIES defaults to 6 (150s linear backoff) because n305 saw
+# clustered 20% ACR connect failures a 3-try/30s budget did not cover.
+# LOCAL_IMAGE gets 2 fast tries then that budget, then retags to the ACR name.
 pull_from_local_registry() {
   local tag="$1" attempt=1
   while [ "$attempt" -le "$LOCAL_PULL_RETRIES" ]; do
@@ -376,8 +361,9 @@ deploy_tag() {
   if [ "$ROLLBACK_MODE" -eq 0 ]; then
     validate_oneshot_services || return $?
   fi
-  if [ "$ROLLBACK_MODE" -eq 1 ] && [ -n "$ONESHOT_SERVICES" ]; then
+  if { [ "$ROLLBACK_MODE" -eq 1 ] || [ "$SAME_SHA_RECOVERY" -eq 1 ]; } && [ -n "$ONESHOT_SERVICES" ]; then
     local svc_list="" list_rc=0
+    [ "$SAME_SHA_RECOVERY" -eq 1 ] && log "same-SHA recovery redeploy excludes oneshot services: ${ONESHOT_SERVICES}"
     svc_list="$(rollback_compose_services)" || list_rc=$?
     if [ "$list_rc" -ne 0 ]; then
       return 1
@@ -572,13 +558,14 @@ reconcile_deployed_image() {
 # replicas, and every replica is on the image it should be (ci-templates#144).
 running_release_matches_expected() {
   local expected_id="" services_output="" config_json="" class_output=""
-  local config_rc=0 json_rc=0 class_rc=0 ps_rc=0 running_count=0 target_count=0
+  local config_rc=0 json_rc=0 class_rc=0 ps_rc=0 inspect_rc=0 running_count=0 target_count=0
   local all_svc svc container_id image_id cids_output="" rendered="" side_id="" want=""
   local class_svc class_kind class_image class_rep
   local -a non_oneshot_services=()
   local -A is_target=() rendered_image=() desired=()
 
-  services_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services)" || config_rc=$?
+  services_output="$(cd "$DEPLOY_DIR" && reconcile_docker compose config --services)" || config_rc=$?
+  [ "$config_rc" -eq 124 ] && return 124
   if [ "$config_rc" -ne 0 ]; then
     log "same-SHA running-image check: could not list services; redeploying"
     return 1
@@ -594,11 +581,16 @@ running_release_matches_expected() {
     log "same-SHA running-image check: no long-running service; redeploying"
     return 1
   fi
-  if ! expected_id="$("$DOCKER_BIN" image inspect "${ACR_IMAGE}:${GIT_SHA}" --format '{{.Id}}')" || [ -z "$expected_id" ]; then
+  inspect_rc=0
+  expected_id="$(reconcile_docker image inspect "${ACR_IMAGE}:${GIT_SHA}" --format '{{.Id}}')" || inspect_rc=$?
+  [ "$inspect_rc" -eq 124 ] && return 124
+  if [ "$inspect_rc" -ne 0 ] || [ -z "$expected_id" ]; then
     log "same-SHA running-image check: expected image unavailable; redeploying"
     return 1
   fi
-  config_json="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --format json 2>/dev/null)" || json_rc=$?
+  json_rc=0
+  config_json="$(cd "$DEPLOY_DIR" && reconcile_docker compose config --format json 2>/dev/null)" || json_rc=$?
+  [ "$json_rc" -eq 124 ] && return 124
   if [ "$json_rc" -ne 0 ] || [ -z "$config_json" ] || ! command -v python3 >/dev/null 2>&1; then
     log "same-SHA running-image check: compose json model unavailable; redeploying"
     return 1
@@ -650,7 +642,8 @@ for svc in filter(None, os.environ["SERVICES"].split("\n")):
   for svc in "${non_oneshot_services[@]}"; do
     cids_output=""
     ps_rc=0
-    cids_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running "$svc")" || ps_rc=$?
+    cids_output="$(cd "$DEPLOY_DIR" && reconcile_docker compose ps -q --status running "$svc")" || ps_rc=$?
+    [ "$ps_rc" -eq 124 ] && return 124
     if [ "$ps_rc" -ne 0 ]; then
       log "same-SHA running-image check: could not list containers for ${svc}; redeploying"
       return 1
@@ -669,7 +662,10 @@ for svc in filter(None, os.environ["SERVICES"].split("\n")):
     else
       rendered="${rendered_image[$svc]:-}"
       side_id=""
-      if [ -z "$rendered" ] || ! side_id="$("$DOCKER_BIN" image inspect "$rendered" --format '{{.Id}}' 2>/dev/null)" || [ -z "$side_id" ]; then
+      inspect_rc=0
+      side_id="$(reconcile_docker image inspect "$rendered" --format '{{.Id}}' 2>/dev/null)" || inspect_rc=$?
+      [ "$inspect_rc" -eq 124 ] && return 124
+      if [ "$inspect_rc" -ne 0 ] || [ -z "$rendered" ] || [ -z "$side_id" ]; then
         log "same-SHA running-image check: sidecar ${svc} image inspect failed for ${rendered:-<empty>}; redeploying"
         return 1
       fi
@@ -678,7 +674,10 @@ for svc in filter(None, os.environ["SERVICES"].split("\n")):
     while IFS= read -r container_id; do
       [ -n "$container_id" ] || continue
       image_id=""
-      if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')" || [ "$image_id" != "$want" ]; then
+      inspect_rc=0
+      image_id="$(reconcile_docker inspect "$container_id" --format '{{.Image}}')" || inspect_rc=$?
+      [ "$inspect_rc" -eq 124 ] && return 124
+      if [ "$inspect_rc" -ne 0 ] || [ "$image_id" != "$want" ]; then
         log "same-SHA running-image check: image mismatch expected ${want}, container ${container_id} has ${image_id:-inspect-failed}; redeploying"
         return 1
       fi
@@ -765,7 +764,15 @@ do_deploy() {
         return "$deploy_rc"
       fi
     fi
-    if running_release_matches_expected; then
+    local match_rc=0
+    running_release_matches_expected || match_rc=$?
+    if [ "$match_rc" -eq 124 ]; then
+      log "same-SHA running-image check timed out; refusing an unbounded redeploy"
+      DEPLOY_OUTCOME="deploy_failed"
+      event exit
+      return 1
+    fi
+    if [ "$match_rc" -eq 0 ]; then
       log "this SHA already in last_good_tag; skip forward deploy; reconcile only"
       # deploy_tag() normally creates the "${IMAGE_NAME}:latest" alias before
       # reconcile; restore it here so reconcile's latest==expected assertion
@@ -784,9 +791,12 @@ do_deploy() {
       return 0
     fi
     log "this SHA is last_good_tag but not what is running; deploying it again"
+    # Its probes already passed, so its oneshot migrations already ran.
+    SAME_SHA_RECOVERY=1
   fi
 
   deploy_tag "$GIT_SHA" || deploy_rc=$?
+  SAME_SHA_RECOVERY=0
   if [ "$deploy_rc" -ne 0 ]; then
     log "deploy of $GIT_SHA failed (rc=$deploy_rc)"
   elif health_probe; then
