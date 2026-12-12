@@ -478,37 +478,6 @@ def test_files_reject_unsupported_modes(tmp_path, bad_mode):
     assert not manifest.exists()
 
 
-@pytest.mark.parametrize(
-    "declared",
-    [
-        ["deploy/docker-compose.yml"],
-        ["deploy/docker-compose.yaml"],
-        ["nested/compose.yml"],
-        ["a/b/compose.yaml"],
-        ["docker-compose.yml", "deploy/docker-compose.yml"],
-    ],
-)
-def test_files_reject_subdirectory_compose_paths(tmp_path, declared):
-    root = tmp_path / "checkout"
-    for relpath in [*declared, "docker-compose.yml", "conf/nginx.conf"]:
-        target = root / relpath
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("services: {}\n")
-        target.chmod(0o644)
-    rejected, _, _ = run_normalizer(
-        tmp_path / "bad", valid_images(), files=declared,
-        repo_root=root, files_tar_out=tmp_path / "bad" / "files.tar",
-    )
-    assert rejected.returncode == 2, rejected.stdout + rejected.stderr
-    assert "compose" in rejected.stderr.lower()
-
-    accepted, _, _ = run_normalizer(
-        tmp_path / "ok", valid_images(), files=["docker-compose.yml", "conf/nginx.conf"],
-        repo_root=root, files_tar_out=tmp_path / "ok" / "files.tar",
-    )
-    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
-
-
 def test_probe_url_nfkc_urlsplit_valueerror_becomes_validation_error(tmp_path):
     # A probe URL containing a fullwidth solidus (U+FF0F) survives the
     # FORBIDDEN_URL_RE character check (it is not one of the forbidden ASCII

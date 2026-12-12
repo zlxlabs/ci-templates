@@ -188,7 +188,7 @@ PROBE_STATUS=()
 declare -A SEEN_IMAGE_NAMES=()
 
 load_manifest() {
-  local file="$1" allow_legacy="${2:-0}" line rest kind a b c mode compose_count=0
+  local file="$1" line rest kind a b c mode compose_count=0
   local fields=()
   [[ -f "$file" ]] || { log "manifest not found: $file" >&2; return 1; }
   IMAGE_NAMES=(); IMAGE_REFS=(); PROBE_URLS=(); PROBE_STATUS=(); SEEN_IMAGE_NAMES=()
@@ -236,7 +236,7 @@ load_manifest() {
         ;;
       file)
         [[ "${#fields[@]}" -eq 3 || "${#fields[@]}" -eq 4 ]] || { log "invalid file record column count in manifest: $a" >&2; return 1; }
-        release_file_path_safe "$a" "$allow_legacy" || { log "unsafe or forbidden file path in manifest: $a" >&2; return 1; }
+        release_file_path_safe "$a" || { log "unsafe or forbidden file path in manifest: $a" >&2; return 1; }
         [[ "$b" =~ ^[0-9a-f]{64}$ ]] || { log "invalid file sha256 in manifest: $a" >&2; return 1; }
         if [[ "${#fields[@]}" -eq 3 ]]; then
           mode="0644"
@@ -251,7 +251,7 @@ load_manifest() {
         FILE_PATHS+=("$a")
         FILE_HASHES+=("$b")
         FILE_MODES+=("$mode")
-        is_compose_file_path "$a" "$allow_legacy" && compose_count=$((compose_count + 1))
+        is_compose_file_path "$a" && compose_count=$((compose_count + 1))
         ;;
       *) log "unknown manifest record: $kind" >&2; return 1 ;;
     esac
@@ -749,7 +749,7 @@ do_release() {
     # anything and refuse outright on any mismatch, rather than let compose
     # silently apply a half-old, half-new group.
     local old_names=() cur_names=() name added=() removed=()
-    if load_manifest "$previous_manifest" 1; then
+    if load_manifest "$previous_manifest"; then
       old_names=("${IMAGE_NAMES[@]}")
     fi
     if load_manifest "$RELEASE_MANIFEST"; then

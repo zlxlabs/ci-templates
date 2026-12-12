@@ -255,10 +255,8 @@ def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str
             raise ValidationError(f"files_json path is forbidden: {relpath}")
         if any(part in {".deploy-state", ".git"} for part in parts):
             raise ValidationError(f"files_json path is forbidden: {relpath}")
-        if "/" in relpath and basename in COMPOSE_BASENAMES:
-            raise ValidationError(f"files_json compose file must be in repository root: {relpath}")
 
-    compose_count = sum(path in COMPOSE_BASENAMES for path in paths)
+    compose_count = sum(path.rsplit("/", 1)[-1] in COMPOSE_BASENAMES for path in paths)
     if compose_count != 1:
         raise ValidationError("files_json must contain exactly one compose file")
     if repo_root is None:

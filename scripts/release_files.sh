@@ -20,7 +20,7 @@ release_files_init() {
 }
 
 release_file_path_safe() {
-  local value="$1" allow_nested_compose="${2:-0}" part basename
+  local value="$1" part basename
   [[ "$value" =~ ^[A-Za-z0-9._/-]+$ && "$value" != /* && "$value" != */ && "$value" != -* ]] || return 1
   local parts=()
   IFS='/' read -r -a parts <<< "$value"
@@ -32,20 +32,11 @@ release_file_path_safe() {
   case "$basename" in
     .env|ops.env|.d3-release.env|*.env|docker-compose.override.yml|docker-compose.override.yaml|compose.override.yml|compose.override.yaml) return 1 ;;
   esac
-  if [[ "$allow_nested_compose" -eq 0 && "$value" == */* ]]; then
-    case "$basename" in
-      docker-compose.yml|docker-compose.yaml|compose.yml|compose.yaml) return 1 ;;
-    esac
-  fi
   return 0
 }
 
 is_compose_file_path() {
-  local value="$1" allow_nested="${2:-0}"
-  if [[ "$allow_nested" -eq 1 ]]; then
-    value="${value##*/}"
-  fi
-  case "$value" in
+  case "${1##*/}" in
     docker-compose.yml|docker-compose.yaml|compose.yml|compose.yaml) return 0 ;;
     *) return 1 ;;
   esac
@@ -57,7 +48,7 @@ is_compose_file_path() {
 managed_compose_file() {
   local relpath
   for relpath in "${FILE_PATHS[@]}"; do
-    if is_compose_file_path "$relpath" "${ROLLBACK_MODE:-0}"; then
+    if is_compose_file_path "$relpath"; then
       printf '%s\n' "$relpath"
       return 0
     fi
@@ -176,7 +167,7 @@ prepare_release_files() {
   [[ "${#members[@]}" -eq "${#FILE_PATHS[@]}" ]] || { log "release files tar member count does not match manifest" >&2; return 1; }
   declare -A seen_members=()
   for member in "${members[@]}"; do
-    release_file_path_safe "$member" "${ROLLBACK_MODE:-0}" || { log "unsafe member in release files tar: $member" >&2; return 1; }
+    release_file_path_safe "$member" || { log "unsafe member in release files tar: $member" >&2; return 1; }
     [[ -z "${seen_members[$member]+x}" ]] || { log "duplicate member in release files tar: $member" >&2; return 1; }
     seen_members["$member"]=1
   done
@@ -267,7 +258,7 @@ install_release_files() {
     FILES_INSTALLED=1
     INSTALLED_FILE_PATHS+=("$relpath")
     echo "[release][config-install] path=$relpath result=replaced"
-    if ! is_compose_file_path "$relpath" "${ROLLBACK_MODE:-0}"; then REPLACED_FILE_PATHS+=("$relpath"); fi
+    if ! is_compose_file_path "$relpath"; then REPLACED_FILE_PATHS+=("$relpath"); fi
   done
   return 0
 }
@@ -454,7 +445,7 @@ ensure_staged_release_images() {
 
 deploy_group() {
   local sha="$1" manifest="$2" staged="${3:-0}" prefer_local="${4:-0}"
-  load_manifest "$manifest" "$ROLLBACK_MODE" || return 1
+  load_manifest "$manifest" || return 1
   check_pending || return 130
   if [[ "$sha" == "$D3_RELEASE_TAG" && "$staged" -eq 1 ]]; then FILE_STAGE_DIR="$CURRENT_FILE_STAGE_DIR"; fi
   if [[ "${#FILE_PATHS[@]}" -gt 0 && -z "$FILE_STAGE_DIR" ]]; then
