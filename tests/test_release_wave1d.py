@@ -191,9 +191,15 @@ def test_load_manifest_accepts_4col_modes_and_rejects_invalid_modes_or_extra_col
     bad_cases = [
         (f"file\tdocker-compose.yml\t{sha_hex}\t0600", "invalid file mode in manifest"),
         (f"file\tdocker-compose.yml\t{sha_hex}\t644", "invalid file mode in manifest"),
-        (f"file\tdocker-compose.yml\t{sha_hex}\t0644\textra", "invalid file mode in manifest"),
+        (f"file\tdocker-compose.yml\t{sha_hex}\t", "invalid file mode in manifest"),
+        (f"file\tdocker-compose.yml\t\t{sha_hex}", "invalid file sha256 in manifest"),
+        (f"file\tdocker-compose.yml\t{sha_hex}\t0644\textra", "invalid file record column count"),
         ("image\tfrontend\tfrontend\textra", "unexpected extra column in image record"),
+        ("image\tfrontend\tfrontend\t", "unexpected extra column in image record"),
+        ("image\t\tfrontend\tfrontend", "unexpected extra column in image record"),
         ("probe\thttp://localhost/health\t200\textra", "unexpected extra column in probe record"),
+        ("probe\thttp://localhost/health\t200\t", "unexpected extra column in probe record"),
+        ("D3_RELEASE_MANIFEST=1\t", "unexpected extra column in manifest header"),
     ]
     for idx, (bad_line, expected_err) in enumerate(bad_cases):
         case_root, bad_env, bad_log = _case_env(tmp_path, f"bad-{idx}")
@@ -202,7 +208,9 @@ def test_load_manifest_accepts_4col_modes_and_rejects_invalid_modes_or_extra_col
             "image\tfrontend\tfrontend",
             "probe\thttp://localhost/health\t200",
         ]
-        if bad_line.startswith("image\t"):
+        if bad_line.startswith("D3_RELEASE_MANIFEST=1"):
+            lines[0] = bad_line
+        elif bad_line.startswith("image\t"):
             lines[1] = bad_line
         elif bad_line.startswith("probe\t"):
             lines[2] = bad_line
@@ -318,6 +326,9 @@ def test_host_rejects_subdirectory_compose_paths_in_manifest_and_tar(tmp_path):
     check_script = '''source "$1"
 ! release_file_path_safe "deploy/docker-compose.yml"
 ! is_compose_file_path "deploy/docker-compose.yml"
+release_file_path_safe "deploy/docker-compose.yml" 1
+is_compose_file_path "deploy/docker-compose.yml" 1
+! release_file_path_safe "deploy/.env" 1
 release_file_path_safe "docker-compose.yml"
 is_compose_file_path "docker-compose.yml"
 release_file_path_safe "conf/nginx.conf"
@@ -328,6 +339,73 @@ release_file_path_safe "conf/nginx.conf"
         capture_output=True, text=True,
     )
     assert bash_res.returncode == 0, bash_res.stdout + bash_res.stderr
+
+
+def test_legacy_nested_compose_rolls_back_while_new_release_still_rejected(tmp_path):
+    root, env, log = _case_env(tmp_path, "legacy-nested-rb")
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "deploy").mkdir()
+    (deploy / "nginx").mkdir()
+    live_compose = deploy / "deploy" / "docker-compose.yml"
+    live_conf = deploy / "nginx" / "nginx.conf"
+    legacy_compose = COMPOSE_V1 + b"# legacy-nested\n"
+    legacy_conf = b"legacy nested conf\n"
+    state_dir = Path(env["STATE_DIR"])
+    _write_ustar(state_dir / "files" / "abc123456789.tar", [
+        ("deploy/docker-compose.yml", legacy_compose, 0o644),
+        ("nginx/nginx.conf", legacy_conf, 0o644),
+    ])
+    (state_dir / "last_good_release").write_text("\n".join([
+        "abc123456789",
+        "D3_RELEASE_MANIFEST=1",
+        "image\tfrontend\tfrontend",
+        "image\tbackend\tbackend",
+        "probe\thttp://localhost/frontend\t200",
+        f"file\tdeploy/docker-compose.yml\t{hashlib.sha256(legacy_compose).hexdigest()}",
+        f"file\tnginx/nginx.conf\t{hashlib.sha256(legacy_conf).hexdigest()}",
+    ]) + "\n")
+    cur_manifest = root / "def567890123.manifest"
+    cur_manifest.write_text("\n".join([
+        "D3_RELEASE_MANIFEST=1",
+        "image\tfrontend\tfrontend",
+        "image\tbackend\tbackend",
+        "probe\thttp://localhost/frontend\t200",
+    ]) + "\n")
+    env.update(
+        D3_RELEASE_TAG="def567890123",
+        RELEASE_MANIFEST=str(cur_manifest),
+        HEALTHCHECK_RETRIES="1",
+    )
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str(live_conf.resolve()),
+        compose_file=root / "compose-env.log",
+    )
+    mock_curl_sequence(Path(env["CURL_BIN"]), ["500", "200"])
+
+    rb = run(env)
+    rb_out = rb.stdout + rb.stderr
+    assert rb.returncode == 1, rb_out
+    assert "[release][config-rollback] sha=abc123456789 result=restored" in rb_out
+    assert live_compose.read_bytes() == legacy_compose
+    assert live_conf.read_bytes() == legacy_conf
+    docker_lines = log.read_text().splitlines()
+    assert any(" -f deploy/docker-compose.yml " in line and " up -d" in line for line in docker_lines)
+    assert any("--force-recreate frontend" in line for line in docker_lines)
+
+    # New release declaring deploy/docker-compose.yml must still be rejected.
+    bad_root, bad_env, bad_log = _case_env(tmp_path, "new-nested-rejected")
+    bad_manifest = bad_root / "bad.manifest"
+    bad_manifest.write_text("\n".join([
+        "D3_RELEASE_MANIFEST=1",
+        "image\tfrontend\tfrontend",
+        "probe\thttp://localhost/frontend\t200",
+        f"file\tdeploy/docker-compose.yml\t{hashlib.sha256(legacy_compose).hexdigest()}\t0644",
+    ]) + "\n")
+    bad_env["RELEASE_MANIFEST"] = str(bad_manifest)
+    rejected = run(bad_env)
+    assert rejected.returncode != 0
+    assert "unsafe or forbidden file path in manifest" in rejected.stdout + rejected.stderr
+    assert not bad_log.exists() or "pull " not in bad_log.read_text()
 
 
 def test_rc1_on_unmutated_missing_tar_does_not_set_rollback_unhealthy_while_mutated_returns_rc4(tmp_path):

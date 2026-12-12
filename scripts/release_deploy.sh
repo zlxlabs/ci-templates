@@ -188,22 +188,33 @@ PROBE_STATUS=()
 declare -A SEEN_IMAGE_NAMES=()
 
 load_manifest() {
-  local file="$1" line kind a b c mode compose_count=0
+  local file="$1" allow_legacy="${2:-0}" line rest kind a b c mode compose_count=0
+  local fields=()
   [[ -f "$file" ]] || { log "manifest not found: $file" >&2; return 1; }
   IMAGE_NAMES=(); IMAGE_REFS=(); PROBE_URLS=(); PROBE_STATUS=(); SEEN_IMAGE_NAMES=()
   FILE_PATHS=(); FILE_HASHES=(); FILE_MODES=(); SEEN_FILE_PATHS=(); FILE_STAGE_DIR=""
   local header_seen=0
-  while IFS=$'\t' read -r kind a b c; do
-    [[ -z "$kind" ]] && continue
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    fields=(); rest="$line"
+    while [[ "$rest" == *$'\t'* ]]; do
+      fields+=("${rest%%$'\t'*}")
+      rest="${rest#*$'\t'}"
+    done
+    fields+=("$rest")
+    kind="${fields[0]:-}"
+    a="${fields[1]:-}"
+    b="${fields[2]:-}"
+    c="${fields[3]:-}"
     if [[ "$kind" == "D3_RELEASE_MANIFEST=1" ]]; then
-      [[ -z "$a" && -z "$b" && -z "$c" ]] || { log "unexpected extra column in manifest header" >&2; return 1; }
+      [[ "${#fields[@]}" -eq 1 ]] || { log "unexpected extra column in manifest header" >&2; return 1; }
       header_seen=1
       continue
     fi
     [[ "$header_seen" -eq 1 ]] || { log "manifest header missing" >&2; return 1; }
     case "$kind" in
       image)
-        [[ -z "$c" ]] || { log "unexpected extra column in image record: $a" >&2; return 1; }
+        [[ "${#fields[@]}" -eq 3 ]] || { log "unexpected extra column in image record: $a" >&2; return 1; }
         validate_scalar "$a" || { log "unsafe image name in manifest" >&2; return 1; }
         validate_scalar "$b" || { log "unsafe image ref in manifest" >&2; return 1; }
         [[ "$a" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]] || { log "invalid image name: $a" >&2; return 1; }
@@ -216,7 +227,7 @@ load_manifest() {
         IMAGE_REFS+=("$ACR_REGISTRY/$ACR_NAMESPACE/$b")
         ;;
       probe)
-        [[ -z "$c" ]] || { log "unexpected extra column in probe record: $a" >&2; return 1; }
+        [[ "${#fields[@]}" -eq 3 ]] || { log "unexpected extra column in probe record: $a" >&2; return 1; }
         validate_scalar "$a" || { log "unsafe probe URL" >&2; return 1; }
         probe_url_safe "$a" || { log "invalid probe URL: $a" >&2; return 1; }
         [[ "$b" =~ ^[1-5][0-9][0-9]$ ]] || { log "invalid probe status: $b" >&2; return 1; }
@@ -224,9 +235,10 @@ load_manifest() {
         PROBE_STATUS+=("$b")
         ;;
       file)
-        release_file_path_safe "$a" || { log "unsafe or forbidden file path in manifest: $a" >&2; return 1; }
+        [[ "${#fields[@]}" -eq 3 || "${#fields[@]}" -eq 4 ]] || { log "invalid file record column count in manifest: $a" >&2; return 1; }
+        release_file_path_safe "$a" "$allow_legacy" || { log "unsafe or forbidden file path in manifest: $a" >&2; return 1; }
         [[ "$b" =~ ^[0-9a-f]{64}$ ]] || { log "invalid file sha256 in manifest: $a" >&2; return 1; }
-        if [[ -z "$c" ]]; then
+        if [[ "${#fields[@]}" -eq 3 ]]; then
           mode="0644"
         elif [[ "$c" == "0644" || "$c" == "0755" ]]; then
           mode="$c"
@@ -239,7 +251,7 @@ load_manifest() {
         FILE_PATHS+=("$a")
         FILE_HASHES+=("$b")
         FILE_MODES+=("$mode")
-        is_compose_file_path "$a" && compose_count=$((compose_count + 1))
+        is_compose_file_path "$a" "$allow_legacy" && compose_count=$((compose_count + 1))
         ;;
       *) log "unknown manifest record: $kind" >&2; return 1 ;;
     esac
@@ -737,7 +749,7 @@ do_release() {
     # anything and refuse outright on any mismatch, rather than let compose
     # silently apply a half-old, half-new group.
     local old_names=() cur_names=() name added=() removed=()
-    if load_manifest "$previous_manifest"; then
+    if load_manifest "$previous_manifest" 1; then
       old_names=("${IMAGE_NAMES[@]}")
     fi
     if load_manifest "$RELEASE_MANIFEST"; then
