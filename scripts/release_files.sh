@@ -5,6 +5,7 @@
 release_files_init() {
   FILE_PATHS=()
   FILE_HASHES=()
+  FILE_MODES=()
   FILE_STAGE_DIR=""
   CURRENT_FILE_STAGE_DIR=""
   FORCE_RECREATE_SERVICES=()
@@ -127,20 +128,27 @@ sha256_file() {
 }
 
 verify_file_set() {
-  local root="$1" relpath expected actual path i
+  local root="$1" relpath expected expected_mode actual actual_mode raw_mode path i
   for ((i = 0; i < ${#FILE_PATHS[@]}; i++)); do
     relpath="${FILE_PATHS[$i]}"
     expected="${FILE_HASHES[$i]}"
+    expected_mode="${FILE_MODES[$i]:-0644}"
     path="$root/$relpath"
     actual="missing"
+    actual_mode="missing"
     if [[ -f "$path" && ! -L "$path" ]]; then
       actual="$(sha256_file "$path")" || actual="unreadable"
+      if raw_mode="$(stat -c '%a' "$path" 2>/dev/null)" && [[ "$raw_mode" =~ ^[0-7]{1,4}$ ]]; then
+        actual_mode="$(printf '%04o' "0${raw_mode}")"
+      else
+        actual_mode="unreadable"
+      fi
     fi
-    if [[ "$actual" == "$expected" ]]; then
-      echo "[release][config-verify] path=$relpath sha256=$expected result=ok"
+    if [[ "$actual" == "$expected" && "$actual_mode" == "$expected_mode" ]]; then
+      echo "[release][config-verify] path=$relpath sha256=$expected mode=$expected_mode result=ok"
     else
-      echo "[release][config-verify] path=$relpath expected=$expected actual=$actual result=mismatch" >&2
-      echo "::error::release config verify mismatch path=$relpath expected=$expected actual=$actual" >&2
+      echo "[release][config-verify] path=$relpath expected=$expected actual=$actual expected_mode=$expected_mode actual_mode=$actual_mode result=mismatch" >&2
+      echo "::error::release config verify mismatch path=$relpath expected=$expected actual=$actual expected_mode=$expected_mode actual_mode=$actual_mode" >&2
       return 1
     fi
   done
@@ -148,7 +156,7 @@ verify_file_set() {
 }
 
 prepare_release_files() {
-  local sha="$1" tar_path="$2" stage_root="$3" cache_tar="${4:-}" listing="" member relpath path component
+  local sha="$1" tar_path="$2" stage_root="$3" cache_tar="${4:-}" listing="" member relpath expected_mode path component i
   [[ "${#FILE_PATHS[@]}" -gt 0 ]] || { FILE_STAGE_DIR=""; return 0; }
   [[ -f "$tar_path" && ! -L "$tar_path" ]] || { log "release files tar missing or not a regular file: $tar_path" >&2; return 1; }
   STAGING_DIRS+=("$stage_root")
@@ -163,7 +171,9 @@ prepare_release_files() {
     [[ -z "${seen_members[$member]+x}" ]] || { log "duplicate member in release files tar: $member" >&2; return 1; }
     seen_members["$member"]=1
   done
-  for relpath in "${FILE_PATHS[@]}"; do
+  for ((i = 0; i < ${#FILE_PATHS[@]}; i++)); do
+    relpath="${FILE_PATHS[$i]}"
+    expected_mode="${FILE_MODES[$i]:-0644}"
     [[ -n "${seen_members[$relpath]+x}" ]] || { log "release files tar is missing manifest member: $relpath" >&2; return 1; }
     path="$stage_root"
     IFS='/' read -r -a components <<< "$relpath"
@@ -174,6 +184,7 @@ prepare_release_files() {
     tar --no-same-owner --no-same-permissions -xf "$tar_path" -C "$stage_root" -- "$relpath" || { log "could not extract release file: $relpath" >&2; return 1; }
     path="$stage_root/$relpath"
     [[ -f "$path" && ! -L "$path" ]] || { log "release tar member is not a regular file: $relpath" >&2; return 1; }
+    chmod "$expected_mode" "$path" || { log "could not set mode $expected_mode on staged release file: $relpath" >&2; return 1; }
   done
   FILE_STAGE_DIR="$stage_root"
   verify_file_set "$FILE_STAGE_DIR" || return 1
@@ -191,13 +202,14 @@ verify_live_files() {
 }
 
 install_release_files() {
-  local sha="$1" i relpath staged target parent parent_real deploy_real basename temp
+  local sha="$1" i relpath expected_mode staged target parent parent_real deploy_real basename temp
   REPLACED_FILE_PATHS=(); FORCE_RECREATE_SERVICES=()
   [[ "${#FILE_PATHS[@]}" -gt 0 ]] || return 0
   [[ -n "$FILE_STAGE_DIR" ]] || { log "release file staging directory is unavailable" >&2; return 1; }
   deploy_real="$(realpath -e -- "$DEPLOY_DIR")" || { log "deploy directory cannot be resolved" >&2; return 1; }
   for ((i = 0; i < ${#FILE_PATHS[@]}; i++)); do
     relpath="${FILE_PATHS[$i]}"
+    expected_mode="${FILE_MODES[$i]:-0644}"
     staged="$FILE_STAGE_DIR/$relpath"
     target="$DEPLOY_DIR/$relpath"
     parent="${target%/*}"
@@ -228,6 +240,11 @@ install_release_files() {
       return 1
     fi
     cp -- "$staged" "$temp" || {
+      rm -f -- "$temp"
+      echo "[release][config-install] path=$relpath result=not-writable" >&2
+      return 1
+    }
+    chmod "$expected_mode" "$temp" || {
       rm -f -- "$temp"
       echo "[release][config-install] path=$relpath result=not-writable" >&2
       return 1

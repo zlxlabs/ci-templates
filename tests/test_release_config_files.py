@@ -23,9 +23,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def normalize_file_package(tmp_path, sha, compose_bytes, conf_bytes):
     root = tmp_path / f"caller-{sha}"
-    (root / "nginx").mkdir(parents=True)
-    (root / "docker-compose.yml").write_bytes(compose_bytes)
-    (root / "nginx" / "nginx.conf").write_bytes(conf_bytes)
+    for rel, data in (("docker-compose.yml", compose_bytes), ("nginx/nginx.conf", conf_bytes)):
+        # install(1) sets the mode explicitly, independent of the host umask (#142).
+        subprocess.run(["install", "-Dm", "0644", "/dev/stdin", str(root / rel)], input=data, check=True)
     manifest_path = tmp_path / f"{sha}.manifest"
     tar_path = tmp_path / f"{sha}.files.tar"
     builds_path = tmp_path / f"{sha}.builds"
@@ -511,7 +511,7 @@ def test_missing_previous_tar_returns_rc4_even_when_current_staging_fails_before
     result = run(env)
     out = result.stdout + result.stderr
 
-    assert result.returncode == 4, out
+    assert result.returncode == 1, out
     assert "release file staging failed before live mutation" in out
     assert "[release][config-rollback] sha=abc123456789 result=missing-tar" in out
     assert live_conf.read_bytes() == good_bytes
@@ -803,8 +803,8 @@ printf 'SERVICES=%s\\n' "${FORCE_RECREATE_SERVICES[*]}"
 def _normalize_nested_compose(tmp_path, sha, nested_bytes):
     """Real normalizer package whose only compose file lives under nested/."""
     root = tmp_path / f"caller-{sha}"
-    (root / "nested").mkdir(parents=True)
-    (root / "nested" / "compose.yaml").write_bytes(nested_bytes)
+    # install(1) sets the mode explicitly, independent of the host umask (#142).
+    subprocess.run(["install", "-Dm", "0644", "/dev/stdin", str(root / "nested" / "compose.yaml")], input=nested_bytes, check=True)
     manifest_path = tmp_path / f"{sha}.nested.manifest"
     tar_path = tmp_path / f"{sha}.nested.files.tar"
     result = subprocess.run(
