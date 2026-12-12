@@ -465,8 +465,8 @@ on-call 必须上机看，不能当成「未上线、无需处理」。
 `[deploy][evidence]` 前缀。
 
 其中 `compose-ps` 与 `container-logs` 的**正文只落主机上的取证文件**：`STATE_DIR` 下
-`evidence-<kind>-<sha|tag>-XXXXXX.log`，权限 `0600`（`mktemp` 在 `umask 077` 下创建，生来就是 0600），
-同一类型只保留最近 20 份，其余自动清理。Actions 日志里只留路径、行数和退出码，不带正文——
+`evidence-<kind>-<sha|tag>-XXXXXX.log`，权限 `0600`（`mktemp` 在 `umask 077` 下创建，生来就是 0600）。
+取证文件不自动清理，按需人工清理。Actions 日志里只留路径、行数和退出码，不带正文——
 远端脚本的 stdout 会被原样 print 进公开仓的 Actions 日志，而容器日志里可能有凭据或业务数据。
 需要正文就上机读那个文件：
 

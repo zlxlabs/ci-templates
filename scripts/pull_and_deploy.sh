@@ -198,7 +198,7 @@ write_deploy_result() {
 #
 # mktemp 在 umask 077 下原子创建:文件生来就是 0600、名字唯一、绝不覆盖已有文件。
 # (旧实现按秒级时间戳取名再 chmod:同一秒内两次写入互相覆盖,且 chmod 之前有一段
-# 文件权限尚未收紧的窗口。)
+# 文件权限尚未收紧的窗口。)取证文件不自动清理,由运维按需手动清。
 write_evidence_file() {
   local kind="$1" content="$2" path="" lines=0
   mkdir -p -- "$STATE_DIR" 2>/dev/null || true
@@ -210,23 +210,10 @@ write_evidence_file() {
     echo "::warning::failed to write ${kind} evidence file" >&2
     return 1
   fi
-  prune_evidence_files "$kind"
   if [ -n "$content" ]; then
     lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
   fi
   printf 'file=%s lines=%s' "$path" "$lines"
-}
-
-# 取证文件按 kind 只留最新 20 份:否则每次探针失败都在主机上留一份容器日志副本,
-# 长期跑下去无人清理。只按本函数写出的文件名匹配,不碰 STATE_DIR 里别的东西。
-prune_evidence_files() {
-  local kind="$1" keep=20 path index=0
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    index=$((index + 1))
-    [ "$index" -gt "$keep" ] || continue
-    rm -f -- "$path" || true
-  done < <(ls -1t -- "${STATE_DIR}/evidence-${kind}-"*.log 2>/dev/null)
 }
 
 is_positive_integer() {

@@ -609,6 +609,7 @@ probe_release() {
 # 由调用方降级成 file=unavailable。
 #
 # mktemp 在 umask 077 下原子创建:文件生来就是 0600、名字唯一、绝不覆盖已有文件。
+# 取证文件不自动清理,由运维按需手动清。
 #
 # 与 scripts/pull_and_deploy.sh 的同名函数一致:两个车道本来就各自持有一份
 # log/evidence 逻辑(刻意分叉的两个模板),这里不为了 DRY 新建第三个模块。
@@ -623,23 +624,10 @@ write_evidence_file() {
     echo "::warning::failed to write ${kind} evidence file" >&2
     return 1
   fi
-  prune_evidence_files "$kind"
   if [[ -n "$content" ]]; then
     lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
   fi
   printf 'file=%s lines=%s' "$path" "$lines"
-}
-
-# 取证文件按 kind 只留最新 20 份(同上:不清理会无限堆积)。只按本函数写出的
-# 文件名匹配,不碰 STATE_DIR 里别的东西。
-prune_evidence_files() {
-  local kind="$1" keep=20 path index=0
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    index=$((index + 1))
-    [ "$index" -gt "$keep" ] || continue
-    rm -f -- "$path" || true
-  done < <(ls -1t -- "${STATE_DIR}/evidence-${kind}-"*.log 2>/dev/null)
 }
 
 promote() {
