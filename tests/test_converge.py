@@ -278,6 +278,46 @@ def test_rc0_marks_deployed_events_and_optional_info_card(
     _assert_no_webhook_leak(res, env)
 
 
+def test_rc3_abandoned_during_replay_stays_abandoned(tmp_path):
+    """rc=3 after an operator writes abandoned must not revive the intent.
+
+    The replay marks the record running and drops intents.lock before the
+    deploy script waits on the busy lock. The fake script rewrites status
+    the way set_status does, then returns rc=3.
+    """
+    env = _base_env(tmp_path)
+    write_intent(env)
+    intent_path = _intent_path(env)
+    logs = _install_fake_script(
+        env,
+        rc=3,
+        extra=(
+            "python3 - " + json.dumps(str(intent_path)) + " <<'PY'\n"
+            "import pathlib, sys\n"
+            "path = pathlib.Path(sys.argv[1])\n"
+            "text = path.read_text()\n"
+            "old = '\"status\":\"running\"'\n"
+            "new = '\"status\":\"abandoned\"'\n"
+            "assert old in text, text\n"
+            "path.write_text(text.replace(old, new, 1))\n"
+            "PY"
+        ),
+    )
+
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    intent = _load_intent(env)
+    assert intent["status"] == "abandoned"
+    assert "deferred" not in _event_kinds(env)
+    assert "deferred-ignored" in _event_kinds(env)
+    assert _curl_argv(env).strip() == ""
+
+    second = _run_converge(env)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _load_intent(env)["status"] == "abandoned"
+    assert _run_count(logs) == 1
+
+
 def test_rc3_returns_to_pending_increments_attempts_no_notify(tmp_path):
     """(b) rc=3 → 回到 pending、attempts 加 1、不发卡。"""
     env = _base_env(tmp_path)

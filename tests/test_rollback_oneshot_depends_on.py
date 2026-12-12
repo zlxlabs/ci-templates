@@ -291,9 +291,12 @@ def _owned_image_refs(docker, project):
 def _cleanup_project(docker: str, project: str, deploy_dir: Path):
     compose_file = deploy_dir / ("compose.yml" if (deploy_dir / "compose.yml").exists() else "docker-compose.yml")
     if compose_file.exists():
+        # The release fixture compose interpolates ${D3_RELEASE_TAG:?}. Cleanup
+        # only removes containers, but Compose still interpolates, and a missing
+        # tag makes `down` exit non-zero on the warning-plus-error path.
         result = _run(
             [docker, "compose", "--project-name", project, "-f", str(compose_file), "down", "--volumes", "--remove-orphans"],
-            env={**os.environ, "COMPOSE_PROJECT_NAME": project},
+            env={**os.environ, "COMPOSE_PROJECT_NAME": project, "D3_RELEASE_TAG": OLD_SHA},
             timeout=60,
         )
         assert result.returncode == 0, result.stdout + result.stderr

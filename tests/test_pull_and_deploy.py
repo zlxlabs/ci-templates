@@ -2008,6 +2008,33 @@ def test_oneshot_services_axis1(tmp_path, case, oneshot_services, phase):
         assert len(up_lines) == 1
 
 
+def test_oneshot_rollback_drops_compose_services_stderr_warning(tmp_path):
+    """config --services warnings must not reach rollback compose up (#137)."""
+    env = _oneshot_env(tmp_path, oneshot_services="migrate")
+    assert _run(env).returncode == 0
+    warning = 'time="2026-01-01T00:00:00Z" level=warning msg="the attribute version is obsolete"'
+    docker = Path(env["DOCKER_BIN"])
+    addition = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then\n'
+        '  echo ' + repr(warning) + ' >&2\n'
+        'fi\n'
+    )
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + addition, 1))
+    env["GIT_SHA"] = "def5678"
+    Path(env["DOCKER_LOG"]).write_text("")
+    mock_dir = Path(env["DOCKER_BIN"]).parent
+    _write_exec(mock_dir / "curl", _mock_curl_sequence(tmp_path / "curl-seq.log", [("500", 0), ("500", 0), ("200", 0)]))
+    env["CURL_BIN"] = str(mock_dir / "curl")
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    ups = _compose_up_lines(Path(env["DOCKER_LOG"]).read_text())
+    assert len(ups) == 2, ups
+    _assert_compose_up_services(ups[-1], include=("app",), exclude=("migrate",))
+    assert "obsolete" not in ups[-1]
+    assert "no such service" not in out
+
+
 def test_oneshot_services_probe_failure_rollback_excludes_migrate(tmp_path):
     env = _oneshot_env(tmp_path, oneshot_services="migrate")
     result = _run_oneshot_rollback(env, tmp_path)
@@ -2112,6 +2139,64 @@ def test_reconcile_docker_timeout_returns_rc5(tmp_path):
     assert "timed out after 1s holding host lock" in out
     good = Path(env["STATE_DIR"]) / "last_good_tag"
     assert good.exists() and good.read_text().strip() == "abc1234"
+
+
+def test_promoted_sha_reentry_redeploys_when_running_image_differs(tmp_path):
+    """last_good_tag is not a skip when the running container has another id (#144)."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    marker = str(Path(env["DOCKER_LOG"])) + ".redeployed"
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    drifted = (
+        'if [ "$1" = inspect ] && [[ " $* " == *" --format "* ]]; then\n'
+        '  if [ -f "' + marker + '" ]; then printf "sha256:deadbeef\n"; else printf "sha256:other\n"; fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
+        '  touch "' + marker + '"\n'
+        'fi\n'
+    )
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + drifted, 1))
+    res = _run(env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "not what is running" in out
+    assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()
+    assert "health probe OK" in out
+
+
+def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
+    """last_good_tag with no running container deploys again (#144)."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    marker = str(Path(env["DOCKER_LOG"])) + ".redeployed"
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    empty = (
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n'
+        '  if [ -f "' + marker + '" ]; then printf "cid-app\n"; fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
+        '  touch "' + marker + '"\n'
+        'fi\n'
+    )
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + empty, 1))
+    res = _run(env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "no running container" in out
+    assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()
+    assert "health probe OK" in out
 
 
 def test_promoted_sha_reentry_skips_forward_and_reconciles_only(tmp_path):

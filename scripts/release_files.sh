@@ -11,6 +11,9 @@ release_files_init() {
   REPLACED_FILE_PATHS=()
   CURRENT_FILE_STAGE_FAILED=0
   ROLLBACK_CONFIG_FAILED=0
+  # Survives load_manifest wiping FILE_PATHS, so the rollback guard can still
+  # see that this invocation already replaced a live managed file (#139).
+  FILES_INSTALLED=0
   declare -gA SEEN_FILE_PATHS=()
 }
 
@@ -234,6 +237,7 @@ install_release_files() {
       return 1
     }
     MUTATED=1
+    FILES_INSTALLED=1
     echo "[release][config-install] path=$relpath result=replaced"
     if ! is_compose_file_path "$relpath"; then REPLACED_FILE_PATHS+=("$relpath"); fi
   done
@@ -479,8 +483,69 @@ release_files_deploy_current() {
   deploy_group "$D3_RELEASE_TAG" "$RELEASE_MANIFEST" "$CURRENT_STAGED"
 }
 
+# last_good_release is a past success, not proof the host still runs it.
+# Skip only when every long-running service still matches the rendered image;
+# any doubt returns 1 and the caller redeploys (ci-templates#144).
+release_running_images_match() {
+  local tag="$D3_RELEASE_TAG" compose_args=(compose) services_output="" config_json=""
+  local ps_output="" config_rc=0 ps_rc=0 model_rc=0 svc rendered
+  local -A oneshot_svc=() service_images_map=()
+  local non_oneshot=() map_svc map_img saw_running=0
+  compose_with_managed_file compose_args
+  if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
+  if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
+  services_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --services)" || config_rc=$?
+  if (( config_rc != 0 )); then
+    log "same-SHA running-image check could not list services; redeploying" >&2
+    return 1
+  fi
+  for svc in $ONESHOT_SERVICES; do [[ -n "$svc" ]] && oneshot_svc["$svc"]=1; done
+  while IFS= read -r svc; do
+    [[ -n "$svc" && -z "${oneshot_svc[$svc]+x}" ]] && non_oneshot+=("$svc")
+  done <<< "$services_output"
+  if [[ "${#non_oneshot[@]}" -eq 0 ]]; then
+    log "same-SHA running-image check has no long-running service; redeploying" >&2
+    return 1
+  fi
+  ps_output="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" ps -a --format '{{.Service}}	{{.Image}}')" || ps_rc=$?
+  if (( ps_rc != 0 )); then
+    log "same-SHA running-image check could not list service images; redeploying" >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r map_svc map_img; do
+    [[ -n "$map_svc" && -n "$map_img" ]] || continue
+    service_images_map["$map_svc"]="$map_img"
+    saw_running=1
+  done <<< "$ps_output"
+  if (( saw_running == 0 )); then
+    log "same-SHA running-image check found no running container; redeploying" >&2
+    return 1
+  fi
+  config_json="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --format json)" || model_rc=$?
+  if (( model_rc != 0 )); then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
+  for svc in "${non_oneshot[@]}"; do
+    [[ -n "${service_images_map[$svc]:-}" ]] || {
+      log "same-SHA service ${svc} has no running image; redeploying" >&2
+      return 1
+    }
+    rendered="$(rendered_service_image "$config_json" "$svc")" || {
+      log "same-SHA running-image check could not render ${svc}; redeploying" >&2
+      return 1
+    }
+    if [[ "$rendered" != "${service_images_map[$svc]}" ]]; then
+      log "same-SHA running image mismatch for ${svc}: expected ${rendered}, running ${service_images_map[$svc]}; redeploying" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 release_files_skip_forward() {
   [[ "$CURRENT_FILE_STAGE_FAILED" -eq 0 ]] || return 1
+  release_running_images_match || return 1
   local relpath
   for relpath in "${FILE_PATHS[@]}"; do
     if ! is_compose_file_path "$relpath"; then

@@ -811,13 +811,55 @@ def _single_image_workflow():
     return raw, raw.get("on", raw.get(True))
 
 
-def test_release_local_registry_input_matches_single_image_lane():
+def test_release_local_registry_input_is_build_side_only():
+    """Release keeps the input but does not describe a remote pull (#153).
+
+    The resolution rules stay aligned with the single-image lane. The
+    description must not: release deploys always pull ACR, and saying
+    otherwise is what sent operators looking for a pull that never happens.
+    """
     release = load()[1]["workflow_call"]["inputs"]["local_registry"]
     single = _single_image_workflow()[1]["workflow_call"]["inputs"]["local_registry"]
     assert release["required"] is False
     assert release["default"] == ""
     assert release["type"] == "string"
-    assert release == single
+    assert {key: value for key, value in release.items() if key != "description"} == {
+        key: value for key, value in single.items() if key != "description"
+    }
+    description = release["description"]
+    assert "build-cache and image-copy" in description
+    assert "always pulls from ACR" in description
+    assert "primary push/pull" not in description
+
+
+def test_release_remote_cmd_does_not_forward_local_registry():
+    """The host command keeps pulling ACR; LOCAL_REGISTRY stays on the builder (#153)."""
+    text = WORKFLOW.read_text()
+    remote_start = text.index("printf -v remote_cmd")
+    remote_end = text.index(
+        'ssh "${SSH_OPTS[@]}" "${SSH_USER}@${DEPLOY_HOST}" "$remote_cmd"', remote_start
+    )
+    remote_cmd = text[remote_start:remote_end]
+    assert "LOCAL_REGISTRY" not in remote_cmd
+
+
+def test_release_lane_does_not_grow_single_image_only_inputs():
+    """The input gap is deliberate, not a missed copy (#156).
+
+    Irreversible releases use oneshot_services. There is no rollback_safety
+    switch, no deferred replay, no success receipt, and no GitHub Environment
+    on this lane. Adding one of these names back without a release-side
+    design should fail here before a caller starts depending on it.
+    """
+    inputs = load()[1]["workflow_call"]["inputs"]
+    for name in ("rollback_safety", "deferred_deploy", "notify_on_success", "environment"):
+        assert name not in inputs
+    assert "oneshot_services" in inputs
+    readme = (WORKFLOW.parents[2] / "README.md").read_text()
+    for name in ("rollback_safety", "deferred_deploy", "notify_on_success", "environment"):
+        assert name in readme
+    assert "不提供" in readme
+    assert "remote_cmd" in readme and "LOCAL_REGISTRY" in readme
 
 
 def test_release_resolve_registry_step_matches_single_image_lane():

@@ -302,7 +302,9 @@ compose_list_services() {
   if [[ -f "$ENV_FILE" ]]; then
     compose_args+=(--env-file "$ENV_FILE")
   fi
-  services="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --services 2>&1)" || config_rc=$?
+  # stderr stays on the log. A rc=0 warning must not become a service name
+  # that oneshot rollback then passes to `compose up` (ci-templates#137).
+  services="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" reconcile_docker "${compose_args[@]}" config --services)" || config_rc=$?
   (( config_rc == 124 )) && return 1
   if (( config_rc != 0 )); then
     log "compose config --services failed; compose up will not run" >&2
@@ -659,6 +661,20 @@ do_release() {
   fi
 
   if [[ -n "$previous_sha" && -n "$previous_manifest" && -f "$previous_manifest" && "$previous_sha" != "$D3_RELEASE_TAG" ]]; then
+    # Files were already installed and the previous manifest has nothing to
+    # restore. Replaying old images on the new compose would report a healthy
+    # rollback of a topology that was never last-good (#139). Refuse before the
+    # image-set comparison reloads the manifests. No file-backup state machine.
+    if [[ "${FILES_INSTALLED:-0}" -eq 1 ]]; then
+      local previous_files=0 previous_kind previous_rest
+      while IFS=$'\t' read -r previous_kind previous_rest || [[ -n "$previous_kind" ]]; do
+        [[ "$previous_kind" == "file" ]] && previous_files=$((previous_files + 1))
+      done < "$previous_manifest"
+      if [[ "$previous_files" -eq 0 ]]; then
+        log "rollback refused: current release installed managed files but last good manifest has no file records; manual intervention required, containers left as-is" >&2
+        return 4
+      fi
+    fi
     # Rollback replays the PREVIOUS manifest's declared images via
     # deploy_group -> compose_release, but `compose up -d` always acts on the
     # full docker-compose.yml as it stands on the host right now. If the

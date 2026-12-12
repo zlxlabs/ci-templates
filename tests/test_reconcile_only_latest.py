@@ -123,17 +123,24 @@ def test_reconcile_only_tag_failure_fails_loudly(tmp_path):
     assert not any(c.startswith(f"image inspect {LATEST_REF}") for c in calls)
 
 
-def test_reconcile_only_running_drift_still_red(tmp_path):
+def test_reconcile_only_running_drift_redeploys_instead_of_skipping(tmp_path):
+    """A drifted running container is not a reconcile-only skip (#144).
+
+    last_good_tag matching this SHA used to retag latest and then let
+    reconcile return rc=5. The host is not actually on this SHA, so the
+    deploy must run again. This stand-in rejects compose up, which makes the
+    redeploy fail visibly instead of being reported as reconcile_failed.
+    """
     env = _reconcile_only_env(tmp_path, container_image_id="sha256:drifted")
+    env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
 
     result = _run(env)
     output = result.stdout + result.stderr
-    assert result.returncode == 5, output
-    assert "image reconcile running container mismatch" in output
+    assert result.returncode != 0, output
+    assert "not what is running" in output
     assert "::notice::image reconcile passed" not in output
+    assert "reconcile_failed" not in output
 
     receipt = _receipt(env)
-    assert receipt["outcome"] == "reconcile_failed"
-
-    # 补 latest 的修复已生效，但断言未被削弱：漂移的容器仍然抓到
-    assert TAG_ARGV in _docker_calls(env)
+    assert receipt["outcome"] == "deploy_failed"
+    assert any("compose up -d" in call for call in _docker_calls(env))

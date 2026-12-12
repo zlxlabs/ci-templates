@@ -346,8 +346,10 @@ pull_image() {
 
 compose_list_services() {
   local config_rc=0 services=""
+  # stderr stays on the log. A rc=0 warning must not become a service name
+  # that rollback then feeds to `compose up` (ci-templates#137).
   services="$(
-    cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services 2>&1
+    cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services
   )" || config_rc=$?
   if [ "$config_rc" -ne 0 ]; then
     log "compose config --services failed; compose up will not run" >&2
@@ -599,6 +601,51 @@ reconcile_deployed_image() {
   return 0
 }
 
+# last_good_tag is a past success. Skip only when a long-running container
+# still runs this SHA's image id; otherwise the caller deploys (ci-templates#144).
+running_release_matches_expected() {
+  local expected_id="" services_output="" compose_output="" config_rc=0 compose_rc=0
+  local all_svc container_id image_id inspect_rc=0 saw_running=0
+  local -a non_oneshot_services=()
+  local why=""
+  services_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services)" || config_rc=$?
+  if [ "$config_rc" -ne 0 ]; then why="could not list services"; fi
+  while IFS= read -r all_svc; do
+    [ -n "$all_svc" ] || continue
+    case " $ONESHOT_SERVICES " in
+      *" $all_svc "*) ;;
+      *) non_oneshot_services+=("$all_svc") ;;
+    esac
+  done <<< "$services_output"
+  if [ -z "$why" ] && [ "${#non_oneshot_services[@]}" -eq 0 ]; then why="no long-running service"; fi
+  # Caller already proved the tag exists locally; compare the running ids.
+  if [ -z "$why" ] && ! expected_id="$("$DOCKER_BIN" image inspect --format '{{.Id}}' "${ACR_IMAGE}:${GIT_SHA}")"; then
+    why="expected image disappeared"
+  fi
+  if [ -z "$why" ] && [ -z "$expected_id" ]; then why="expected image id is empty"; fi
+  if [ -z "$why" ]; then
+    compose_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose ps -q --status running "${non_oneshot_services[@]}")" || compose_rc=$?
+    if [ "$compose_rc" -ne 0 ]; then why="could not list containers"; fi
+  fi
+  if [ -z "$why" ]; then
+    while IFS= read -r container_id; do
+      [ -n "$container_id" ] || continue
+      saw_running=1
+      image_id=""
+      if image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
+        [ "$image_id" = "$expected_id" ] || why="image mismatch expected ${expected_id}, container ${container_id} has ${image_id}"
+      else
+        inspect_rc=$?
+        why="container ${container_id} inspect failed (rc=${inspect_rc})"
+      fi
+      [ -z "$why" ] || break
+    done <<< "$compose_output"
+    if [ -z "$why" ] && [ "$saw_running" -ne 1 ]; then why="no running container"; fi
+  fi
+  [ -z "$why" ] || { log "same-SHA running-image check: ${why}; redeploying"; return 1; }
+  return 0
+}
+
 # Shared rollback primitive for probe failure and forward deploy_tag failure.
 # Caller must only invoke this when prev_good is non-empty and != GIT_SHA.
 # last_good_tag is left unchanged. Sets DEPLOY_OUTCOME. Returns 1 or 4.
@@ -663,9 +710,12 @@ do_deploy() {
   fi
 
   if [ "$prev_good" = "$GIT_SHA" ]; then
-    log "this SHA already in last_good_tag; skip forward deploy; reconcile only"
-    local expected_ref="$ACR_IMAGE:$GIT_SHA"
-    if ! "$DOCKER_BIN" image inspect --format '{{.Id}}' "$expected_ref" >/dev/null 2>&1; then
+    local expected_ref="$ACR_IMAGE:$GIT_SHA" present_rc=0
+    # rc captured so set -e cannot turn a missing tag into a script exit. A
+    # pruned tag keeps the pull-then-reconcile repair; a present tag must
+    # match the running image before the deploy is skipped (#144).
+    "$DOCKER_BIN" image inspect --format '{{.Id}}' "$expected_ref" >/dev/null 2>&1 || present_rc=$?
+    if [ "$present_rc" -ne 0 ]; then
       pull_image "$expected_ref" || deploy_rc=$?
       if [ "$deploy_rc" -ne 0 ]; then
         log "deploy of $GIT_SHA failed (rc=$deploy_rc)"
@@ -674,21 +724,25 @@ do_deploy() {
         return "$deploy_rc"
       fi
     fi
-    # deploy_tag() normally creates the "${IMAGE_NAME}:latest" alias before
-    # reconcile; restore it here so reconcile's latest==expected assertion
-    # does not false-red when latest was pruned on the host.
-    local tag_rc=0
-    "$DOCKER_BIN" tag "$expected_ref" "${IMAGE_NAME}:latest" || tag_rc=$?
-    if [ "$tag_rc" -ne 0 ]; then
-      log "deploy of $GIT_SHA failed (rc=$tag_rc)"
-      DEPLOY_OUTCOME=deploy_failed
+    if [ "$present_rc" -ne 0 ] || running_release_matches_expected; then
+      log "this SHA already in last_good_tag; skip forward deploy; reconcile only"
+      # deploy_tag() normally creates the "${IMAGE_NAME}:latest" alias before
+      # reconcile; restore it here so reconcile's latest==expected assertion
+      # does not false-red when latest was pruned on the host.
+      local tag_rc=0
+      "$DOCKER_BIN" tag "$expected_ref" "${IMAGE_NAME}:latest" || tag_rc=$?
+      if [ "$tag_rc" -ne 0 ]; then
+        log "deploy of $GIT_SHA failed (rc=$tag_rc)"
+        DEPLOY_OUTCOME=deploy_failed
+        event exit
+        return "$tag_rc"
+      fi
+      record_last_good_identity "$expected_ref"
+      DEPLOY_OUTCOME="skipped_already_deployed"
       event exit
-      return "$tag_rc"
+      return 0
     fi
-    record_last_good_identity "$expected_ref"
-    DEPLOY_OUTCOME="skipped_already_deployed"
-    event exit
-    return 0
+    log "this SHA is last_good_tag but not what is running; deploying it again"
   fi
 
   deploy_tag "$GIT_SHA" || deploy_rc=$?

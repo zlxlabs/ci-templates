@@ -251,6 +251,95 @@ def test_legacy_last_good_without_file_records_skips_config_rollback_and_preserv
     assert "[release][config-rollback] sha=abc123456789 result=skipped-no-file-records" in out
     assert dotenv.read_bytes() == b"SECRET=host-owned\n"
 
+def test_installed_files_without_previous_file_records_refuse_pseudo_rollback(tmp_path):
+    """First release that ships a compose file cannot roll back onto it.
+
+    The previous manifest has no file records, so restoring it would replay
+    the old images against the compose this release just overwrote and then
+    report the rollback healthy. Refuse with rc=4 before any rollback up.
+    """
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    deploy = Path(env["DEPLOY_DIR"])
+    live_compose = deploy / "docker-compose.yml"
+    live_compose.write_bytes(b"services:\n  frontend: {}\n  backend: {}\n# previous host compose\n")
+    before = live_compose.read_bytes()
+
+    manifest_path, tar_path = normalize_file_package(
+        tmp_path, "def567890123",
+        b"services:\n  frontend: {}\n  backend: {}\n# new packaged compose\n",
+        b"new conf\n",
+    )
+    (deploy / "nginx").mkdir(exist_ok=True)
+    env.update(
+        D3_RELEASE_TAG="def567890123",
+        RELEASE_MANIFEST=str(manifest_path),
+        RELEASE_FILES_TAR=str(tar_path),
+    )
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str((deploy / "nginx" / "nginx.conf").resolve()),
+        compose_file=tmp_path / "compose-env.log",
+    )
+    mock_curl(Path(env["CURL_BIN"]), "500")
+    log.write_text("")
+
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 4, out
+    assert "rollback refused: current release installed managed files" in out
+    assert "rollback to" not in out
+    assert "result=skipped-no-file-records" not in out
+    assert "result=restored" not in out
+    assert live_compose.read_bytes() != before
+    ups = [line for line in log.read_text().splitlines() if " up -d" in line]
+    assert len(ups) == 2, ups
+    assert all("abc123456789" not in line for line in ups)
+
+
+def test_previous_file_records_still_restore_and_report_healthy(tmp_path):
+    """Control for the refusal above: a previous file record still restores."""
+    env, log = base(tmp_path)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nginx").mkdir()
+    live_conf = deploy / "nginx" / "nginx.conf"
+    live_compose = deploy / "docker-compose.yml"
+    first_manifest, first_tar = normalize_file_package(
+        tmp_path, "abc123456789",
+        b"services:\n  frontend: {}\n  backend: {}\n",
+        b"known good conf\n",
+    )
+    env.update(RELEASE_MANIFEST=str(first_manifest), RELEASE_FILES_TAR=str(first_tar))
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str(live_conf.resolve()),
+        compose_file=tmp_path / "compose-env.log",
+    )
+    first = run(env)
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    next_manifest, next_tar = normalize_file_package(
+        tmp_path, "def567890123",
+        b"services:\n  frontend: {}\n  backend: {}\n# replacement\n",
+        b"replacement conf\n",
+    )
+    env.update(
+        D3_RELEASE_TAG="def567890123",
+        RELEASE_MANIFEST=str(next_manifest),
+        RELEASE_FILES_TAR=str(next_tar),
+    )
+    from test_release_deploy import mock_curl_sequence
+    env["HEALTHCHECK_RETRIES"] = "1"
+    mock_curl_sequence(Path(env["CURL_BIN"]), ["500", "200"])
+    log.write_text("")
+
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 1, out
+    assert "[release][config-rollback] sha=abc123456789 result=restored" in out
+    assert "rollback to abc123456789 healthy" in out
+    assert live_compose.read_bytes() == b"services:\n  frontend: {}\n  backend: {}\n"
+    assert live_conf.read_bytes() == b"known good conf\n"
+
+
 
 def test_install_refuses_symlink_and_does_not_follow_target(tmp_path):
     env, _ = base(tmp_path)

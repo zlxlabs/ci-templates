@@ -1874,6 +1874,111 @@ def test_reconcile_compose_config_failure_returns_rc5(tmp_path):
     assert (Path(env["STATE_DIR"]) / "last_good_release").exists()
 
 
+def _warn_on_config_services(docker, warning):
+    body = docker.read_text()
+    addition = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then\n'
+        '  echo ' + repr(warning) + ' >&2\n'
+        'fi\n'
+    )
+    docker.write_text(body.replace('#!/bin/bash\n', '#!/bin/bash\n' + addition, 1))
+
+
+def test_compose_services_stderr_warning_is_not_a_service_name(tmp_path):
+    """A rc=0 deprecation warning must not become a service name (#137)."""
+    env, log = _oneshot_base(tmp_path, oneshot_services="migrate")
+    warning = 'time="2026-01-01T00:00:00Z" level=warning msg="the attribute version is obsolete"'
+    _warn_on_config_services(Path(env["DOCKER_BIN"]), warning)
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "release image reconcile mismatch" not in out
+    assert "could not list compose services" not in out
+    ups = _compose_up_lines(log.read_text())
+    assert len(ups) == 1
+    assert "obsolete" not in ups[0]
+
+
+def test_oneshot_rollback_ignores_compose_services_stderr_warning(tmp_path):
+    """Rollback compose up must not receive the warning line (#137)."""
+    env, log = _oneshot_base(tmp_path, oneshot_services="migrate")
+    assert run(env).returncode == 0
+    warning = 'time="2026-01-01T00:00:00Z" level=warning msg="the attribute version is obsolete"'
+    env["D3_RELEASE_TAG"] = "def567890123"
+    log.write_text("")
+    (log.parent / "compose-up.count").unlink(missing_ok=True)
+    _warn_on_config_services(Path(env["DOCKER_BIN"]), warning)
+    mock_curl(Path(env["CURL_BIN"]), "500")
+    result = run(env)
+    out = result.stdout + result.stderr
+    ups = _compose_up_lines(log.read_text())
+    assert result.returncode != 0, out
+    assert len(ups) >= 2, ups
+    _assert_compose_up_services(ups[-1], include=("app",), exclude=("migrate",))
+    assert "obsolete" not in ups[-1]
+    assert "no such service" not in out
+
+
+def test_promoted_sha_reentry_redeploys_when_running_image_differs(tmp_path):
+    """last_good matching this SHA is not enough when the container drifted (#144)."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    marker = str(log) + ".redeployed"
+    stale = (
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then\n'
+        '  if [ -f "' + marker + '" ]; then\n'
+        '    printf "frontend\\tfrontend:%s\\nbackend\\tbackend:%s\\n" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"\n'
+        '  else\n'
+        '    printf "frontend\\tstale-frontend:deadbeef\\nbackend\\tstale-backend:deadbeef\\n"\n'
+        '  fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
+        '  touch "' + marker + '"\n'
+        'fi\n'
+    )
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + stale, 1))
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "skip forward deploy" not in out
+    assert "running image mismatch" in out
+    ups = [line for line in log.read_text().splitlines() if " up -d" in line]
+    assert ups, log.read_text()
+
+
+def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
+    """A good record with no running container must be deployed again (#144)."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    docker = Path(env["DOCKER_BIN"])
+    body = docker.read_text()
+    marker = str(log) + ".redeployed"
+    empty = (
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -a "* ]] && [[ " $* " == *" --format "* ]]; then\n'
+        '  if [ -f "' + marker + '" ]; then\n'
+        '    printf "frontend\\tfrontend:%s\\nbackend\\tbackend:%s\\n" "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"\n'
+        '  fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then\n'
+        '  touch "' + marker + '"\n'
+        'fi\n'
+    )
+    docker.write_text(body.replace("#!/bin/bash\n", "#!/bin/bash\n" + empty, 1))
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "skip forward deploy" not in out
+    assert "no running container" in out
+    ups = [line for line in log.read_text().splitlines() if " up -d" in line]
+    assert ups, log.read_text()
+
+
 def test_promoted_sha_reentry_skips_forward_compose_and_oneshot(tmp_path):
     env, log = _oneshot_base(tmp_path, oneshot_services="migrate")
     assert run(env).returncode == 0

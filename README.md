@@ -67,6 +67,19 @@ services:
 forward 路径、碰生产前的 `compose up` 之前校验——写错则 fail-loud 点名，不会拖到回滚时才炸。
 若声明集合覆盖了 compose 中的全部服务，回滚会拒绝执行（避免空服务列表退化成全量 up）。
 
+两条 lane 是刻意分叉，不是漏抄。release lane 相对单镜像 lane **没有**这些输入，
+也不要在 caller 里给本模板传它们：
+
+| 单镜像 lane 有、release lane 没有 | release lane 的对应做法 |
+|---|---|
+| `rollback_safety`（`unsafe` / `conditional`） | 不提供。不可逆只用 `oneshot_services` 表示回滚时不重跑这些服务；整组回滚仍会尝试，镜像集变化时拒绝并返回 `rc=4` |
+| `deferred_deploy` | 不提供。忙锁超时仍是 `rc=3`，由 caller 自己决定是否重跑 |
+| `notify_on_success` | 不提供。成功回执不由本模板发 |
+| `environment` | 不提供。job 不绑定 GitHub Environment；凭据仍是调用方仓库 secrets 里显式列出的那 6 个 |
+
+`local_registry` 在 release lane 只给构建机做构建缓存和镜像副本。`remote_cmd` 不传
+`LOCAL_REGISTRY`，目标机始终从 ACR 拉取；单镜像 lane 才会把本地 registry 传给目标机。
+
 构建仍使用不可变 `${GITHUB_SHA::12}`。远端脚本分两个阶段运行：先在锁外拉取并校验这次发布的
 不可变 SHA 镜像并 retag 为 `<image_name>:<sha>`，完成本地 staging；随后才按忙锁 → host `flock`
 顺序进入临界区，在双锁内仅写入统一的 `D3_RELEASE_TAG` compose 环境文件，运行
@@ -157,10 +170,16 @@ fail-loud，但「不碰 live」只对改 live 之前的失败成立，按失败
   （`result=not-writable` / `symlink-refused`）。
 - **安装后 / 探针后读回不一致**：主机文件已被替换，整组回滚把配置文件与镜像
   一起装回旧版本，且不提升 last-good。
-- 同一 SHA 重跑时，live 文件与 manifest 不符则 **skip-forward 被禁止**，强制
-  完整重新下发（防把漂移当成功）。
-- 上一份发布没有 file 记录（升级窗口）时跳过文件还原
-  （`skipped-no-file-records`），镜像回滚不变。
+- 同一 SHA 重跑时，`last_good` 只说明这个 SHA 曾经成功过。skip-forward 还要先
+  核对运行中的长期服务：镜像与本次渲染结果一致才跳过前向部署、只做对账；没有
+  运行中容器，或容器还在跑别的镜像，就回落正常的 `compose up` 加探针（两条 lane
+  同一条规则）。live 受管文件与 manifest 不符同样禁止 skip-forward。
+- 本次发布已经把受管文件写到主机，而上一份 `last_good` manifest 没有任何
+  `file` 记录时，拒绝伪回滚并返回 `rc=4`（与镜像集变化的「需人工介入」相同）：
+  不存在可恢复的旧字节，不能拿已被覆盖的新 compose 去 `compose up` 旧镜像再报
+  healthy。上一份发布自己带了 file 记录时，回滚仍恢复那些字节。本次发布没有
+  安装任何受管文件（旧 manifest 也没有 file 记录）时，文件侧仍是
+  `skipped-no-file-records`，只回滚镜像。
 
 **主机前置**：声明文件的父目录必须对 `ssh_user` 可写（安装是同目录 `mv`，不 chmod、
 不 sudo，不可写时 fail-loud 打 `result=not-writable`）。不满足就不要把该路径写进
@@ -285,8 +304,9 @@ D3 部署链路现状是「VM201 构建 → push 公网阿里云 ACR → 目标�
   ~3 秒——同网段链路真出问题大概率是"整个不可达",给它套 ACR 的 150 秒预算纯属
   浪费),不通就无缝回退到未改动的 ACR 拉取预算(`PULL_RETRIES`,默认 6 次、线性
   退避、累计 150 秒)。本地拉到的字节会 retag 成规范 `ACR_IMAGE:tag` 名字——
-  `last_good_tag` / 回滚逻辑只认这个名字,不关心字节来自哪个 registry。release lane 的
-  ACR 拉取也已对齐到同一 `PULL_RETRIES` 默认 6 次、线性退避、累计 150 秒预算。
+  `last_good_tag` / 回滚逻辑只认这个名字,不关心字节来自哪个 registry。这段
+  「内网优先、ACR 兜底」只属于单镜像 lane；release lane 见上面的输入差表，
+  目标机始终从 ACR 拉取，预算同样是默认 6 次、线性退避、累计 150 秒。
 - 目标机若够不到那个内网 registry（tailnet 不通 / 域名解析不了），用
   `local_registry: off` 显式关掉这一条调用，或把 Variable 清空。
 
