@@ -11,7 +11,7 @@
 - **拿不到锁**：`flock -w ${GC_LOCK_WAIT_SECONDS}`（默认 10 秒）失败后打印 `host-image-gc-skipped-lock-busy` 并以 0 退出。不调用任何 `docker` 清理命令。
 - **持锁上限**：清理动作整段被 `timeout --kill-after=5s ${GC_HOLD_TIMEOUT_SECONDS}s`（默认 120 秒）包住。超时打印 `host-image-gc-timeout` 并非零退出，锁随进程退出释放。
 - **常规档**（使用率 `< GC_EMERGENCY_DISK_PCT`，默认 85）：只删除「没有任何容器（含已退出）引用」且本机 `Metadata.LastTagTime` 早于 `GC_RETENTION_HOURS`（默认 72 小时）的镜像，按 image ID 执行 `docker image rm -f`，并清理构建缓存（`docker builder prune -f`）。`LastTagTime` 缺失、空或零值（`0001-01-01...`）的镜像保守保留。**不使用 `docker image prune --filter until=`**，因为它按 `Created` 计算，会误删老 SHA 重跑或回滚后重新打上的镜像。
-- **紧急档**（使用率 `>= GC_EMERGENCY_DISK_PCT`）：仍在同一把锁内执行 `docker image prune -af` 与 `docker builder prune -f`。清理后仍 `>= GC_ALERT_DISK_PCT`（默认 85）则打印 `host-image-gc-disk-still-high` 并非零退出，让 systemd 与监控看见。
+- **紧急档**（使用率 `>= GC_EMERGENCY_DISK_PCT`）：仍在同一把锁内执行 `docker image prune -af` 与 `docker builder prune -f`。清理后仍 `>= GC_ALERT_DISK_PCT`（默认 85）则打印 `host-image-gc-disk-still-high` 并非零退出；非零退出仅记录进 systemd 单元状态与 journal，无自动告警联动，需人工通过 `systemctl --failed`、`systemctl status d3-docker-image-gc.service` 或 `journalctl -u d3-docker-image-gc.service` 查看。
 
 数值参数非法（非正整数，或百分比不在 1–100）时打印 `host-image-gc-invalid-config` 并立即非零退出。
 

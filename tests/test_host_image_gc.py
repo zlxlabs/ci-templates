@@ -351,3 +351,11 @@ def test_systemd_unit_is_oneshot_timer_without_until_filter():
     assert "docker-prune.sh" in readme
     assert "__DEPLOY_USER__" in readme
     assert "__GC_SH__" in readme
+
+
+def test_readme_documents_systemd_journal_failure_visibility_without_monitoring_claim():
+    readme = README.read_text()
+    assert "监控" not in readme
+    assert "systemctl --failed" in readme
+    assert "systemctl status d3-docker-image-gc.service" in readme
+    assert "journalctl -u d3-docker-image-gc.service" in readme

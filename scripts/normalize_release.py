@@ -65,6 +65,7 @@ PROBE_KEYS = frozenset({"url", "expect_status"})
 COMPOSE_BASENAMES = frozenset(
     {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
 )
+ALLOWED_FILE_MODES = frozenset({0o644, 0o755})
 DENIED_BASENAMES = frozenset(
     {
         ".env",
@@ -235,7 +236,7 @@ def normalize(images_raw: object, probes_raw: object) -> tuple[
     return images, probes, builds
 
 
-def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str, bytes]]:
+def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str, bytes, int]]:
     if not isinstance(files_raw, list):
         raise ValidationError("files_json must be an array")
     if not files_raw:
@@ -254,8 +255,10 @@ def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str
             raise ValidationError(f"files_json path is forbidden: {relpath}")
         if any(part in {".deploy-state", ".git"} for part in parts):
             raise ValidationError(f"files_json path is forbidden: {relpath}")
+        if "/" in relpath and basename in COMPOSE_BASENAMES:
+            raise ValidationError(f"files_json compose file must be in repository root: {relpath}")
 
-    compose_count = sum(path.rsplit("/", 1)[-1] in COMPOSE_BASENAMES for path in paths)
+    compose_count = sum(path in COMPOSE_BASENAMES for path in paths)
     if compose_count != 1:
         raise ValidationError("files_json must contain exactly one compose file")
     if repo_root is None:
@@ -269,7 +272,7 @@ def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str
         raise ValidationError("--repo-root is not a directory")
 
     total_size = 0
-    validated: list[tuple[str, bytes]] = []
+    validated: list[tuple[str, bytes, int]] = []
     for relpath in paths:
         source = root
         source_stat = None
@@ -286,6 +289,11 @@ def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str
 
         if source_stat is None or not stat.S_ISREG(source_stat.st_mode):
             raise ValidationError(f"files_json source must be a regular file: {relpath}")
+        mode = stat.S_IMODE(source_stat.st_mode)
+        if mode not in ALLOWED_FILE_MODES:
+            raise ValidationError(
+                f"files_json source has unsupported mode {mode:04o} (allowed: 0644, 0755): {relpath}"
+            )
         if source_stat.st_size > MAX_FILE_SIZE:
             raise ValidationError(f"files_json file exceeds 1 MiB: {relpath}")
         try:
@@ -304,7 +312,7 @@ def _validate_files(files_raw: object, repo_root: Path | None) -> list[tuple[str
         total_size += len(content)
         if total_size > MAX_FILES_SIZE:
             raise ValidationError("files_json total size exceeds 4 MiB")
-        validated.append((relpath, content))
+        validated.append((relpath, content, mode))
     return validated
 
 
@@ -316,20 +324,20 @@ def _write_manifest(path: Path, images, probes, files=()) -> None:
         lines.append(f"image\t{image['image_name']}\t{image['image_name']}")
     for url, status in probes:
         lines.append(f"probe\t{url}\t{status}")
-    for relpath, content in files:
-        lines.append(f"file\t{relpath}\t{hashlib.sha256(content).hexdigest()}")
+    for relpath, content, mode in files:
+        lines.append(f"file\t{relpath}\t{hashlib.sha256(content).hexdigest()}\t{mode:04o}")
     _atomic_write(path, "\n".join(lines) + "\n")
 
 
-def _write_files_tar(path: Path, files: list[tuple[str, bytes]]) -> None:
+def _write_files_tar(path: Path, files: list[tuple[str, bytes, int]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp")
     with temp.open("wb") as output:
         with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-            for relpath, content in files:
+            for relpath, content, mode in files:
                 member = tarfile.TarInfo(relpath)
                 member.size = len(content)
-                member.mode = 0o644
+                member.mode = mode
                 member.uid = 0
                 member.gid = 0
                 member.uname = ""
