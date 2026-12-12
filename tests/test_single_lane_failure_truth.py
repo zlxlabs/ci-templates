@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -20,6 +21,17 @@ from test_deferred_deploy_workflow import (
     _write_transport_fakes,
 )
 from test_deferred_deploy_workflow import _transport_records
+from test_release_deploy import (
+    base as release_base,
+    mock_curl as release_mock_curl,
+    run as release_run,
+)
+from test_pull_and_deploy import (
+    _base_env,
+    _mock_curl_sequence,
+    _run,
+    _write_exec,
+)
 from test_workflow_contract import _load, _step_by_id
 
 
@@ -227,3 +239,103 @@ def test_converge_is_active_only_when_timer_and_service_both_prove_it(
         assert show_call in systemctl_log, systemctl_log
     else:
         assert show_call not in systemctl_log, systemctl_log
+
+
+# --- #140: 容器日志正文只进主机取证文件,不进公开 Actions 日志 ----------------
+
+LEAK_MARKER = "SECRET-ish-business-payload-do-not-publish"
+
+
+def _evidence_summary(out: str, kind: str) -> tuple[Path, dict[str, str]]:
+    """从 stdout 里取唯一一行取证摘要,返回 (路径, 字段)。"""
+    prefix = f"[deploy][evidence] {kind} file="
+    matches = [line for line in out.splitlines() if line.startswith(prefix)]
+    assert len(matches) == 1, out
+    fields = dict(
+        part.split("=", 1) for part in matches[0].split() if "=" in part
+    )
+    return Path(fields["file"]), fields
+
+
+def test_single_lane_probe_evidence_goes_to_host_file_not_stdout(tmp_path):
+    """探针失败时 compose logs 正文里可能是凭据/业务数据,一律不许多印到 stdout。"""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env_with_evidence(tmp_path, mock_dir)
+    good = Path(env["STATE_DIR"]) / "last_good_tag"
+    good.parent.mkdir(parents=True, exist_ok=True)
+    good.write_text("old1111\n")
+
+    result = _run(env)
+    out = result.stdout + result.stderr
+
+    assert result.returncode == 1, out
+    assert LEAK_MARKER not in out, out
+    logs_file, logs_fields = _evidence_summary(out, "container-logs")
+    assert logs_fields["lines"] == "1", logs_fields
+    assert logs_fields["rc"] == "0", logs_fields
+    logs_bytes = logs_file.read_text()
+    assert LEAK_MARKER in logs_bytes
+    assert stat.S_IMODE(logs_file.stat().st_mode) == 0o600, oct(logs_file.stat().st_mode)
+    assert logs_file.parent == Path(env["STATE_DIR"])
+
+    ps_file, _ = _evidence_summary(out, "compose-ps")
+    assert LEAK_MARKER in ps_file.read_text()
+    assert stat.S_IMODE(ps_file.stat().st_mode) == 0o600
+
+
+def _base_env_with_evidence(tmp_path: Path, mock_dir: Path) -> dict:
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="500")
+    env["GIT_SHA"] = "new2222"
+    _write_exec(
+        mock_dir / "curl",
+        _mock_curl_sequence(tmp_path / "curl-seq.log", [("500", 0), ("500", 0), ("200", 0)]),
+    )
+    _write_exec(
+        mock_dir / "docker",
+        f"""#!/bin/bash
+echo "$@" >> "{env['DOCKER_LOG']}"
+if [ "$1" = "compose" ] && [ "$2" = "ps" ] && [ "$#" -eq 2 ]; then
+  printf '%s\\n' '{LEAK_MARKER}-ps'
+  exit 0
+fi
+if [ "$1" = "compose" ] && [ "$2" = "logs" ]; then
+  printf '%s\\n' '{LEAK_MARKER}-logs'
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ] && [[ "$*" == *"{{index .RepoDigests 0}}"* ]]; then
+  printf '%s\\n' "registry.example.com/ns/demo@sha256:digest-a"
+  exit 0
+fi
+if [ "$1" = "pull" ] && [ "$#" -eq 2 ]; then exit 0; fi
+if [ "$1" = "tag" ] && [ "$#" -eq 3 ]; then exit 0; fi
+if [ "$1" = "compose" ] && [ "$2" = "up" ] && [ "$3" = "-d" ] && [ "$#" -eq 3 ]; then exit 0; fi
+echo "unexpected-docker: $*" >&2
+exit 97
+""",
+    )
+    return env
+
+
+def test_release_lane_evidence_goes_to_host_file_not_stdout(tmp_path):
+    """release 车道的回滚取证同样只留路径/行数/退出码,正文进 STATE_DIR 文件。"""
+    env, _ = release_base(tmp_path, evidence_marker=LEAK_MARKER)
+    assert release_run(env).returncode == 0
+    env["D3_RELEASE_TAG"] = "def567890123"
+    release_mock_curl(Path(env["CURL_BIN"]), "500")
+
+    result = release_run(env)
+    out = result.stdout + result.stderr
+
+    assert result.returncode != 0, out
+    assert LEAK_MARKER not in out, out
+    logs_file, logs_fields = _evidence_summary(out, "container-logs")
+    assert logs_fields["lines"] == "1", logs_fields
+    assert logs_fields["rc"] == "0", logs_fields
+    assert LEAK_MARKER in logs_file.read_text()
+    assert stat.S_IMODE(logs_file.stat().st_mode) == 0o600, oct(logs_file.stat().st_mode)
+    assert logs_file.parent == Path(env["STATE_DIR"])
+
+    ps_file, _ = _evidence_summary(out, "compose-ps")
+    assert LEAK_MARKER in ps_file.read_text()
+    assert stat.S_IMODE(ps_file.stat().st_mode) == 0o600

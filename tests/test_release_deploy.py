@@ -69,13 +69,26 @@ fi
 '''
 
 
-def mock_docker(path: Path, log: Path, *, compose_rc=0, fail_pull=False, fail_tag=False):
+def mock_docker(path: Path, log: Path, *, compose_rc=0, fail_pull=False, fail_tag=False,
+                evidence_marker: str | None = None):
+    # evidence_marker 让 `compose ps` / `compose logs` 输出一行可搜索的特征串,
+    # 用于断言取证正文的去向(#140)。默认 None 时生成内容与以前逐字相同。
+    evidence_lines = ""
+    if evidence_marker is not None:
+        evidence_lines = (
+            f'if [ "$1" = compose ] && [ "$2" = ps ] && [ "$#" -eq 2 ]; then\n'
+            f'  printf \'%s\\n\' "{evidence_marker}-ps"; exit 0\n'
+            'fi\n'
+            f'if [ "$1" = compose ] && [ "$2" = logs ]; then\n'
+            f'  printf \'%s\\n\' "{evidence_marker}-logs"; exit 0\n'
+            'fi\n'
+        )
     write_exec(
         path,
         f'''#!/bin/bash
 echo "$@" >> "{log}"
 {_reconcile_mock_bash()}
-if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
+{evidence_lines}if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
   printf 'frontend:%s\\nbackend:%s\\n' "$D3_RELEASE_TAG" "$D3_RELEASE_TAG"
   exit 0
 fi
@@ -102,11 +115,13 @@ def manifest(path: Path, sha="abc123456789"):
     )
 
 
-def base(tmp_path, *, status="200", compose_rc=0, fail_pull=False, fail_tag=False):
+def base(tmp_path, *, status="200", compose_rc=0, fail_pull=False, fail_tag=False,
+         evidence_marker: str | None = None):
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     log = tmp_path / "docker.log"
-    mock_docker(bindir / "docker", log, compose_rc=compose_rc, fail_pull=fail_pull, fail_tag=fail_tag)
+    mock_docker(bindir / "docker", log, compose_rc=compose_rc, fail_pull=fail_pull, fail_tag=fail_tag,
+                evidence_marker=evidence_marker)
     mock_curl(bindir / "curl", status)
     deploy = tmp_path / "deploy"
     deploy.mkdir(exist_ok=True)

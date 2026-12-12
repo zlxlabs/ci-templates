@@ -191,6 +191,29 @@ write_deploy_result() {
   echo "[deploy][evidence] result-json: ${result}"
 }
 
+# 容器日志与 compose ps 的正文只落主机取证文件(#140)。本脚本的 stdout 会被
+# workflow 原样 print 进公开仓的 Actions 日志,正文里可能有凭据或业务数据。
+# 成功时向 stdout 输出一行 `file=<路径> lines=<行数>`,权限 0600;失败时打
+# warning 并返回 1,由调用方降级成 file=unavailable。
+write_evidence_file() {
+  local kind="$1" content="$2" path lines=0
+  mkdir -p -- "$STATE_DIR" 2>/dev/null || true
+  path="${STATE_DIR}/evidence-${kind}-${GIT_SHA}-$(date -u '+%Y%m%dT%H%M%SZ').log"
+  if ! ( umask 077; : > "$path" ); then
+    echo "::warning::failed to create ${kind} evidence file; its content is withheld from the log" >&2
+    return 1
+  fi
+  if [ -n "$content" ] && ! printf '%s\n' "$content" >> "$path"; then
+    echo "::warning::failed to write ${kind} evidence file" >&2
+    return 1
+  fi
+  chmod 0600 -- "$path" 2>/dev/null || true
+  if [ -n "$content" ]; then
+    lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
+  fi
+  printf 'file=%s lines=%s' "$path" "$lines"
+}
+
 is_positive_integer() {
   [[ "$1" =~ ^[1-9][0-9]*$ ]]
 }
@@ -744,7 +767,7 @@ do_deploy() {
   event enter
   mkdir -p "$STATE_DIR"
 
-  local prev_good="" prev_good_digest="" deploy_rc=0 compose_ps container_logs compose_ps_rc=0 container_logs_rc=0
+  local prev_good="" prev_good_digest="" deploy_rc=0 compose_ps container_logs compose_ps_rc=0 container_logs_rc=0 evidence_note=""
   [ -f "$GOOD_TAG_FILE" ] && prev_good="$(cat "$GOOD_TAG_FILE")"
   [ -f "$GOOD_DIGEST_FILE" ] && prev_good_digest="$(cat "$GOOD_DIGEST_FILE")"
   local seed_module="$(dirname -- "${BASH_SOURCE[0]}")/seed_baseline.sh"
@@ -814,7 +837,6 @@ do_deploy() {
     return 0
   else
     log "health probe FAILED for ${GIT_SHA}"
-    echo "[deploy][evidence] compose-ps:"
     compose_ps=""
     compose_ps="$(
       cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
@@ -825,8 +847,8 @@ do_deploy() {
     elif [ "$compose_ps_rc" -ne 0 ]; then
       log "[deploy][evidence] compose-ps failed (rc=${compose_ps_rc})"
     fi
-    printf '%s\n' "$compose_ps" | sed 's/^/[deploy][evidence] /' || true
-    echo "[deploy][evidence] container-logs:"
+    evidence_note="$(write_evidence_file compose-ps "$compose_ps")" || evidence_note="file=unavailable lines=0"
+    echo "[deploy][evidence] compose-ps ${evidence_note} rc=${compose_ps_rc}"
     container_logs=""
     container_logs="$(
       cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
@@ -837,7 +859,8 @@ do_deploy() {
     elif [ "$container_logs_rc" -ne 0 ]; then
       log "[deploy][evidence] container-logs failed (rc=${container_logs_rc})"
     fi
-    printf '%s\n' "$container_logs" | sed 's/^/[deploy][evidence] /' || true
+    evidence_note="$(write_evidence_file container-logs "$container_logs")" || evidence_note="file=unavailable lines=0"
+    echo "[deploy][evidence] container-logs ${evidence_note} rc=${container_logs_rc}"
   fi
 
   if [ -n "$prev_good" ] && [ "$prev_good" != "$GIT_SHA" ]; then
