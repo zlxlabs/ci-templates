@@ -517,7 +517,7 @@ jobs:
                  D3_REPO='${D3_REPO}' \
                  D3_NOTIFY_ON_SUCCESS='${NOTIFY_ON_SUCCESS}' \
                  bash '${REMOTE_SCRIPT}'; rc=\$?; \
-                 if systemctl is-active --quiet d3-converge.timer && [ \"\$(systemctl show d3-converge.service -p Result --value)\" = success ]; then echo '[deploy][evidence] converge: active'; else echo '[deploy][evidence] converge: inactive'; fi; \
+                 if systemctl is-active --quiet d3-converge.timer && [ \"\$(systemctl show d3-converge.service -p Result --value)\" = success ] && converge_ran_at=\$(systemctl show d3-converge.service -p ExecMainExitTimestampMonotonic --value) && [ -n \"\${converge_ran_at}\" ] && [ \"\${converge_ran_at}\" != 0 ]; then echo '[deploy][evidence] converge: active'; else echo '[deploy][evidence] converge: inactive'; fi; \
                  rm -rf -- '${REMOTE_DIR}'; exit \$rc"
               )" || remote_rc=$?
               printf '%s\n' "$remote_output"

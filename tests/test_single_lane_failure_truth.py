@@ -161,7 +161,13 @@ def _write_systemctl_fake(mock_dir: Path) -> None:
 printf '%s\\n' "$*" >> "{log}"
 case "$1" in
   is-active) exit "${{TIMER_RC:-0}}" ;;
-  show) printf '%s\\n' "${{SERVICE_RESULT:-success}}"; exit 0 ;;
+  show)
+    case "$*" in
+      *ExecMainExitTimestampMonotonic*) printf '%s\\n' "${{EXEC_MAIN_EXIT_US-1700000000000000}}" ;;
+      *) printf '%s\\n' "${{SERVICE_RESULT:-success}}" ;;
+    esac
+    exit 0
+    ;;
 esac
 exit 1
 """
@@ -191,7 +197,9 @@ def _converge_fragment(tmp_path: Path) -> str:
     ]
     assert len(commands) == 1, commands
     command = commands[0]
-    start = command.index(f"if systemctl")
+    # 从第一条 systemctl 调用所在的那一段（`; ` 分隔）切起:这样无论实现把
+    # 取值放在 if 里还是先赋给变量,取到的都是真正发到远端的字节。
+    start = command.rfind("; ", 0, command.index("systemctl")) + len("; ")
     end = command.index("rm -rf --", start)
     return command[start:end].rstrip().rstrip(";")
 
@@ -210,16 +218,26 @@ def _run_converge_fragment(tmp_path: Path, fragment: str, **env_extra) -> tuple[
 
 
 @pytest.mark.parametrize(
-    ("timer_rc", "service_result", "expected", "consults_service"),
+    ("timer_rc", "service_result", "exec_main_exit_us", "expected"),
     [
-        ("0", "success", "[deploy][evidence] converge: active", True),
-        ("0", "failed", "[deploy][evidence] converge: inactive", True),
-        ("1", "success", "[deploy][evidence] converge: inactive", False),
+        ("0", "success", "1700000000000000", "[deploy][evidence] converge: active"),
+        ("0", "failed", "1700000000000000", "[deploy][evidence] converge: inactive"),
+        ("1", "success", "1700000000000000", "[deploy][evidence] converge: inactive"),
+        # systemd 对从未跑过的 service 报 Result=success、ExecMainExitTimestampMonotonic=0,
+        # 光看这两项会把「一次都没收敛过」说成 active。
+        ("0", "success", "0", "[deploy][evidence] converge: inactive"),
+        ("0", "success", "", "[deploy][evidence] converge: inactive"),
     ],
-    ids=["timer-and-service-ok", "timer-ok-service-failed", "timer-inactive"],
+    ids=[
+        "timer-and-service-ok",
+        "timer-ok-service-failed",
+        "timer-inactive",
+        "service-never-ran",
+        "service-run-timestamp-empty",
+    ],
 )
 def test_converge_is_active_only_when_timer_and_service_both_prove_it(
-    tmp_path, timer_rc, service_result, expected, consults_service
+    tmp_path, timer_rc, service_result, exec_main_exit_us, expected
 ):
     """timer 只是"会不会被拉起";service 的 Result 才是"上一轮收敛成没成"。
 
@@ -228,18 +246,28 @@ def test_converge_is_active_only_when_timer_and_service_both_prove_it(
     """
     fragment = _converge_fragment(tmp_path)
     out, systemctl_log = _run_converge_fragment(
-        tmp_path, fragment, TIMER_RC=timer_rc, SERVICE_RESULT=service_result
+        tmp_path,
+        fragment,
+        TIMER_RC=timer_rc,
+        SERVICE_RESULT=service_result,
+        EXEC_MAIN_EXIT_US=exec_main_exit_us,
     )
 
     assert out == expected, out
     assert CONVERGE_TIMER in systemctl_log
-    # timer 没在转时没必要再问 service(&& 短路);timer 在转就必须真的去查
-    # Result —— 这是"只看 timer"的实现做不到的那一步。
-    show_call = f"show {CONVERGE_SERVICE} -p Result --value"
-    if consults_service:
-        assert show_call in systemctl_log, systemctl_log
+    # && 短路:timer 没在转时不会问 service;问了 Result 且为 success 才继续问
+    # 上次执行时间戳。两条都要真的发出去,否则「只看 timer / 只看 Result」都能
+    # 混过去。
+    result_call = f"show {CONVERGE_SERVICE} -p Result --value"
+    ran_at_call = f"show {CONVERGE_SERVICE} -p ExecMainExitTimestampMonotonic --value"
+    if timer_rc == "0":
+        assert result_call in systemctl_log, systemctl_log
     else:
-        assert show_call not in systemctl_log, systemctl_log
+        assert result_call not in systemctl_log, systemctl_log
+    if timer_rc == "0" and service_result == "success":
+        assert ran_at_call in systemctl_log, systemctl_log
+    else:
+        assert ran_at_call not in systemctl_log, systemctl_log
 
 
 # --- #140: 容器日志正文只进主机取证文件,不进公开 Actions 日志 ----------------
@@ -316,3 +344,101 @@ def test_release_lane_evidence_goes_to_host_file_not_stdout(tmp_path):
     ps_file, _ = _evidence_summary(out, "compose-ps")
     assert LEAK_MARKER in ps_file.read_text()
     assert stat.S_IMODE(ps_file.stat().st_mode) == 0o600
+
+
+# --- 取证文件的命名、权限与保留量（两个车道同一套规则）-----------------------
+
+PULL_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pull_and_deploy.sh"
+RELEASE_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release_deploy.sh"
+EVIDENCE_FUNCS = ("write_evidence_file", "prune_evidence_files")
+
+
+def _evidence_function_source(script: Path) -> str:
+    """把两个函数原样从脚本里切出来——测的是脚本里真正的那份实现。"""
+    text = script.read_text()
+    blocks = []
+    for name in EVIDENCE_FUNCS:
+        start = text.index(f"{name}() {{")
+        end = text.index("\n}\n", start) + len("\n}\n")
+        blocks.append(text[start:end])
+    return "\n".join(blocks)
+
+
+def _run_evidence_functions(script: Path, tmp_path: Path, body: str):
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    env = os.environ | {
+        "STATE_DIR": str(state),
+        "GIT_SHA": "abc1234",
+        "D3_RELEASE_TAG": "rel123456789",
+    }
+    completed = subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + _evidence_function_source(script) + "\n" + body],
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    return completed, state
+
+
+@pytest.mark.parametrize(
+    "script", [PULL_SCRIPT, RELEASE_SCRIPT], ids=["pull_and_deploy", "release_deploy"]
+)
+def test_evidence_file_is_unique_and_0600_at_creation(script, tmp_path):
+    """同一秒内连写两次必须是两个文件,且创建出来就是 0600(没有事后 chmod 窗口)。"""
+    completed, state = _run_evidence_functions(
+        script,
+        tmp_path,
+        'write_evidence_file container-logs "line-one"; echo;'
+        'write_evidence_file container-logs "line-two"; echo',
+    )
+    out = _combined(completed)
+
+    assert completed.returncode == 0, out
+    paths = [
+        Path(tok.split("=", 1)[1])
+        for line in out.splitlines()
+        for tok in line.split()
+        if tok.startswith("file=")
+    ]
+    assert len(paths) == 2, out
+    assert paths[0] != paths[1], out
+    for path, expected in zip(paths, ("line-one", "line-two")):
+        assert path.exists(), path
+        assert path.read_text() == expected + "\n"
+        assert path.parent == state
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, oct(path.stat().st_mode)
+
+
+@pytest.mark.parametrize(
+    "script", [PULL_SCRIPT, RELEASE_SCRIPT], ids=["pull_and_deploy", "release_deploy"]
+)
+def test_evidence_files_keep_only_the_latest_twenty_per_kind(script, tmp_path):
+    """每次失败都留一份日志会无限堆积;按 kind 只留 20 份,且不动别的文件。"""
+    completed, state = _run_evidence_functions(
+        script,
+        tmp_path,
+        'printf "x\\n" > "$STATE_DIR/last_good_tag"\n'
+        'write_evidence_file compose-ps "keep-me" > /dev/null; echo\n'
+        'for i in $(seq 1 25); do sleep 0.01; write_evidence_file container-logs "run-$i" > /dev/null; done\n'
+        'last="$(write_evidence_file container-logs "latest" | sed "s/.*file=//; s/ lines=.*//")"\n'
+        'printf "last=%s\\n" "$last"\n',
+    )
+    out = _combined(completed)
+
+    assert completed.returncode == 0, out
+    kept = sorted(state.glob("evidence-container-logs-*.log"))
+    assert len(kept) == 20, kept
+    contents = {path.read_text() for path in kept}
+    assert "run-1\n" not in contents, "最旧的那份必须被删掉"
+    # 26 次 container-logs 写入(25 次循环 + latest)只留最新 20 份 → 最旧 6 份消失。
+    assert "run-6\n" not in contents, contents
+    assert "run-7\n" in contents, contents
+    assert "latest\n" in contents
+    last = Path(out.split("last=", 1)[1].split()[0])
+    assert last.exists(), out
+    assert last.read_text() == "latest\n"
+    # 换 kind 与状态文件都不受影响。
+    assert len(list(state.glob("evidence-compose-ps-*.log"))) == 1
+    assert (state / "last_good_tag").read_text() == "x\n"
