@@ -57,7 +57,7 @@ services:
 不会 SSH 重试或提升 last-good。
 
 `oneshot_services` 是可选 compose 一次性/迁移服务声明（默认 `""` = 完全保持现状，50+
-存量 caller 零回归）。值为**空格分隔**的 compose 服务名（不是 ACR 镜像名）。**forward
+存量 caller 零回归）。列在这里的一次性服务同样不参与同 SHA skip-forward 的常驻运行容器检查。值为**空格分隔**的 compose 服务名（不是 ACR 镜像名）。**forward
 路径行为不变**：仍是无服务参数的 `compose up -d`，migrate 照常跑。**只在回滚路径**
 把 compose up 收窄为「全部服务 − 声明集合」，并加 `--no-deps`，防止 Compose 按
 `depends_on` 重建并重跑已执行过的 migration（issue #24 事故根因：库已被新版本向前迁移后，

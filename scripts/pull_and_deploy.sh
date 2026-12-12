@@ -1,23 +1,8 @@
 #!/bin/bash
 # SSH-side deploy internals for the ci-templates reusable workflow (T4).
-#
-# Hardened over the docker-package skill's original pull_and_deploy.sh:
-#   - per-host flock      : concurrent deploys to the same host serialize
-#   - immutable SHA tag   : deploys ${ACR_IMAGE}:${GIT_SHA}, never :latest
-#   - last-good tracking  : records the last healthy tag for rollback
-#   - health probe gate   : warmup + retries + expected status
-#   - auto rollback       : probe or deploy_tag failure -> redeploy previous good tag
-#   - busy-lock gate      : opt-in (BUSY_LOCK_FILE); exit codes: 0=healthy
-#                           (probe + image reconcile passed), 1=probe failed
-#                           (rolled back), 3=deferred (service busy, busy lock
-#                           not acquired in time, old container untouched),
-#                           5=deploy healthy but image reconcile failed
-#                           (last_good already promoted; no auto-rollback)
-#   - deferred intent     : opt-in (INTENT_FILE_ENABLED=true); on exit 3,
-#                           persist latest deploy intent under ~/.d3-converge
-#
-# All inputs come from the environment so the build-deploy.yml job can export
-# them and so tests can inject mocks (DOCKER_BIN / CURL_BIN).
+# Inputs come from the environment so build-deploy.yml can export them and
+# tests can inject DOCKER_BIN / CURL_BIN. Exit codes: 0 healthy, 1 probe
+# failed (rolled back), 3 deferred, 4 rollback not proven, 5 reconcile failed.
 set -euo pipefail
 
 # --- required inputs ---------------------------------------------------------
@@ -276,28 +261,10 @@ if [ -n "$LOCAL_IMAGE" ]; then
   fi
 fi
 
-# --- pull with retry + local fallback ----------------------------------------
-# 单发 docker pull 碰上 registry 网络抖动(EOF/reset/timeout)会整场判死;而 SHA tag
-# 由发布端首次推送后复用,本地已有的同 tag 镜像(回滚残留/预热)按不可变 SHA 身份识别 —— registry 单独挂
-# 不应该拦下部署(2026-07-09 n305→ACR 间歇抖,imflow 因此 9 连败)。
-#
-# 为什么 PULL_RETRIES 默认是 6(而不是 3):2026-07-28 10:20 CST 从部署目标机 n305
-# 对 crpi-0vsre5argteykh9m.cn-guangzhou.personal.cr.aliyuncs.com/v2/ 连续发 20 次
-# HTTPS 探测,结果 OK=16 FAIL=4(失败率 20%),且失败成簇出现(第 11、12 次连续失
-# 败),表现为 TCP connect 挂死到超时 —— 与 2026-07-27 晚间部署日志里的
-# "dial tcp 8.134.34.201:443: i/o timeout" 一致。旧预算 PULL_RETRIES=3 配线性退避
-# delay*attempt(10+20=30 秒)小于观测到的坏窗口,导致 2026-07-27 当晚三次部署
-# (13:00 / 15:12 / 16:24 UTC)全部因 3/3 pull 失败而中止。retries=6 把总等待预算
-# 提到 10+20+30+40+50=150 秒(线性退避算法不变,只调次数),足以跨过实测到的成簇
-# 失败窗口。该链路问题在 hosted runner 时代就存在,不是 self-hosted 迁移引入的。
-#
-# 本地 registry 快速路径(opt-in,LOCAL_IMAGE 非空才生效):2026-07-27 实测同网段
-# 端到端拉取只要 0.458 秒,真出问题大概率是"整个不可达"而不是"抖一下就好"——
-# 照搬上面 ACR 的 150 秒累计预算纯属浪费等待。默认 2 次、基础延迟 1 秒(线性退避
-# 1+2=3 秒)就足够分辨"能连"与"连不上",连不上就快速切到下面完全未改动的 ACR
-# 预算,不会把总部署时长拖长。拉到的字节 retag 成规范名 ${ACR_IMAGE}:${tag} ——
-# 下游 deploy_tag()/last_good_tag/回滚只认这个名字,不关心字节来自哪个 registry
-# (两个 registry 接收的是同一 SHA tag 对应的发布镜像)。
+# Pull retry. PULL_RETRIES defaults to 6 (150s linear backoff) because n305
+# saw clustered 20% ACR connect failures that a 3-try/30s budget did not cover.
+# LOCAL_IMAGE, when set, gets 2 fast tries then the same ACR budget; retag
+# keeps the canonical ACR_IMAGE:tag name.
 pull_from_local_registry() {
   local tag="$1" attempt=1
   while [ "$attempt" -le "$LOCAL_PULL_RETRIES" ]; do
@@ -601,17 +568,15 @@ reconcile_deployed_image() {
   return 0
 }
 
-# last_good_tag is a past success. Skip only when every long-running service
-# still has a running container on the image it should have (ci-templates#144).
-# One matching container does not cover a missing sibling, and a third-party
-# sidecar is not required to run this release's image.
+# Skip only when each long-running service has exactly its desired running
+# replicas, and every replica is on the image it should be (ci-templates#144).
 running_release_matches_expected() {
   local expected_id="" services_output="" config_json="" class_output=""
-  local config_rc=0 json_rc=0 class_rc=0 ps_rc=0 side_rc=0 saw=0
-  local all_svc svc container_id image_id cids_output="" rendered="" side_id=""
-  local class_svc class_kind class_image classified=0
-  local -a non_oneshot_services=() target_services=() sidecar_services=()
-  local -A is_target=() rendered_image=()
+  local config_rc=0 json_rc=0 class_rc=0 ps_rc=0 running_count=0 target_count=0
+  local all_svc svc container_id image_id cids_output="" rendered="" side_id="" want=""
+  local class_svc class_kind class_image class_rep
+  local -a non_oneshot_services=()
+  local -A is_target=() rendered_image=() desired=()
 
   services_output="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --services)" || config_rc=$?
   if [ "$config_rc" -ne 0 ]; then
@@ -629,65 +594,59 @@ running_release_matches_expected() {
     log "same-SHA running-image check: no long-running service; redeploying"
     return 1
   fi
-  if ! expected_id="$("$DOCKER_BIN" image inspect "${ACR_IMAGE}:${GIT_SHA}" --format '{{.Id}}')"; then
-    log "same-SHA running-image check: expected image disappeared; redeploying"
+  if ! expected_id="$("$DOCKER_BIN" image inspect "${ACR_IMAGE}:${GIT_SHA}" --format '{{.Id}}')" || [ -z "$expected_id" ]; then
+    log "same-SHA running-image check: expected image unavailable; redeploying"
     return 1
   fi
-  [ -n "$expected_id" ] || {
-    log "same-SHA running-image check: expected image id is empty; redeploying"
-    return 1
-  }
-
-  # A stand-in with no rendered model, or no python3, keeps the old reading:
-  # every non-oneshot service is part of this release. A real model splits
-  # third-party sidecars (redis, postgres) from the image this SHA built.
   config_json="$(cd "$DEPLOY_DIR" && "$DOCKER_BIN" compose config --format json 2>/dev/null)" || json_rc=$?
-  if [ "$json_rc" -eq 0 ] && [ -n "$config_json" ] && command -v python3 >/dev/null 2>&1; then
-    class_output="$(
-      IMAGE_NAME="$IMAGE_NAME" ACR_IMAGE="$ACR_IMAGE" GIT_SHA="$GIT_SHA" \
-      SERVICES="$(printf '%s\n' "${non_oneshot_services[@]}")" \
-      python3 -c '
+  if [ "$json_rc" -ne 0 ] || [ -z "$config_json" ] || ! command -v python3 >/dev/null 2>&1; then
+    log "same-SHA running-image check: compose json model unavailable; redeploying"
+    return 1
+  fi
+  class_output="$(IMAGE_NAME="$IMAGE_NAME" ACR_IMAGE="$ACR_IMAGE" GIT_SHA="$GIT_SHA" SERVICES="$(printf '%s\n' "${non_oneshot_services[@]}")" python3 -I -c '
 import json, os, sys
+def replicas(obj):
+    if (obj.get("deploy") or {}).get("mode") == "global":
+        sys.exit(1)
+    scale = obj.get("scale")
+    dep = (obj.get("deploy") or {}).get("replicas")
+    for value in (scale, dep):
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            sys.exit(1)
+    if scale is not None and dep is not None and scale != dep:
+        sys.exit(1)
+    return scale if scale is not None else (dep if dep is not None else 1)
 payload = json.load(sys.stdin)
-services = [item for item in os.environ["SERVICES"].split("\n") if item]
-image_name = os.environ["IMAGE_NAME"]
-acr = os.environ["ACR_IMAGE"]
+names = (os.environ["IMAGE_NAME"], os.environ["ACR_IMAGE"])
 sha = os.environ["GIT_SHA"]
-exact = {f"{image_name}:latest", f"{image_name}:{sha}", f"{acr}:latest", f"{acr}:{sha}"}
-prefixes = (f"{image_name}:", f"{acr}:")
-for svc in services:
-    image = payload["services"][svc]["image"]
+exact = {f"{name}:latest" for name in names} | {f"{name}:{sha}" for name in names}
+prefixes = tuple(name + ":" for name in names)
+for svc in filter(None, os.environ["SERVICES"].split("\n")):
+    obj = payload["services"][svc]
+    image = obj.get("image")
     if not isinstance(image, str) or not image:
         sys.exit(1)
     kind = "target" if image in exact or image.startswith(prefixes) else "sidecar"
-    sys.stdout.write(f"{svc}\t{kind}\t{image}\n")
-' <<<"$config_json"
-    )" || class_rc=$?
+    sys.stdout.write(f"{svc}\t{kind}\t{image}\t{replicas(obj)}\n")
+' <<<"$config_json")" || class_rc=$?
+  if [ "$class_rc" -ne 0 ] || [ -z "$class_output" ]; then
+    log "same-SHA running-image check: compose json model unavailable; redeploying"
+    return 1
   fi
-  if [ "$class_rc" -eq 0 ] && [ -n "$class_output" ]; then
-    while IFS=$'\t' read -r class_svc class_kind class_image; do
-      [ -n "$class_svc" ] || continue
-      rendered_image["$class_svc"]="$class_image"
-      if [ "$class_kind" = target ]; then
-        is_target["$class_svc"]=1
-        target_services+=("$class_svc")
-      else
-        sidecar_services+=("$class_svc")
-      fi
-    done <<< "$class_output"
+  while IFS=$'\t' read -r class_svc class_kind class_image class_rep; do
+    [ -n "$class_svc" ] || continue
+    rendered_image["$class_svc"]="$class_image"
+    desired["$class_svc"]="$class_rep"
+    if [ "$class_kind" = target ]; then is_target["$class_svc"]=1; target_count=$((target_count + 1)); fi
+  done <<< "$class_output"
+  if [ "${#rendered_image[@]}" -ne "${#non_oneshot_services[@]}" ]; then
+    log "same-SHA running-image check: compose json model unavailable; redeploying"
+    return 1
   fi
-  classified=$(( ${#target_services[@]} + ${#sidecar_services[@]} ))
-  if [ "$classified" -ne "${#non_oneshot_services[@]}" ]; then
-    target_services=("${non_oneshot_services[@]}")
-    sidecar_services=()
-    is_target=()
-    for svc in "${target_services[@]}"; do is_target["$svc"]=1; done
-  fi
-  if [ "${#target_services[@]}" -eq 0 ]; then
+  if [ "$target_count" -eq 0 ]; then
     log "same-SHA running-image check: no target service; redeploying"
     return 1
   fi
-
   for svc in "${non_oneshot_services[@]}"; do
     cids_output=""
     ps_rc=0
@@ -696,42 +655,34 @@ for svc in services:
       log "same-SHA running-image check: could not list containers for ${svc}; redeploying"
       return 1
     fi
-    saw=0
+    running_count=0
     while IFS= read -r container_id; do
-      [ -n "$container_id" ] || continue
-      saw=1
-      if [ -n "${is_target[$svc]+x}" ]; then
-        if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
-          log "same-SHA running-image check: container ${container_id} inspect failed; redeploying"
-          return 1
-        fi
-        if [ "$image_id" != "$expected_id" ]; then
-          log "same-SHA running-image check: image mismatch expected ${expected_id}, container ${container_id} has ${image_id}; redeploying"
-          return 1
-        fi
-      else
-        rendered="${rendered_image[$svc]:-}"
-        side_id=""
-        side_rc=0
-        if [ -n "$rendered" ]; then
-          side_id="$("$DOCKER_BIN" image inspect "$rendered" --format '{{.Id}}' 2>/dev/null)" || side_rc=$?
-        fi
-        if [ "$side_rc" -eq 0 ] && [ -n "$side_id" ]; then
-          if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')"; then
-            log "same-SHA running-image check: container ${container_id} inspect failed; redeploying"
-            return 1
-          fi
-          if [ "$image_id" != "$side_id" ]; then
-            log "same-SHA running-image check: sidecar ${svc} image mismatch; redeploying"
-            return 1
-          fi
-        fi
-      fi
+      [ -n "$container_id" ] && running_count=$((running_count + 1))
     done <<< "$cids_output"
-    if [ "$saw" -ne 1 ]; then
-      log "same-SHA running-image check: service ${svc} has no running container; redeploying"
+    if [ "$running_count" -ne "${desired[$svc]}" ]; then
+      log "same-SHA running-image check: service ${svc} running=${running_count} != desired=${desired[$svc]}; redeploying"
       return 1
     fi
+    [ "$running_count" -eq 0 ] && continue
+    if [ -n "${is_target[$svc]+x}" ]; then
+      want="$expected_id"
+    else
+      rendered="${rendered_image[$svc]:-}"
+      side_id=""
+      if [ -z "$rendered" ] || ! side_id="$("$DOCKER_BIN" image inspect "$rendered" --format '{{.Id}}' 2>/dev/null)" || [ -z "$side_id" ]; then
+        log "same-SHA running-image check: sidecar ${svc} image inspect failed for ${rendered:-<empty>}; redeploying"
+        return 1
+      fi
+      want="$side_id"
+    fi
+    while IFS= read -r container_id; do
+      [ -n "$container_id" ] || continue
+      image_id=""
+      if ! image_id="$("$DOCKER_BIN" inspect "$container_id" --format '{{.Image}}')" || [ "$image_id" != "$want" ]; then
+        log "same-SHA running-image check: image mismatch expected ${want}, container ${container_id} has ${image_id:-inspect-failed}; redeploying"
+        return 1
+      fi
+    done <<< "$cids_output"
   done
   return 0
 }

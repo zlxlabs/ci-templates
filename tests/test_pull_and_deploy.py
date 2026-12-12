@@ -30,6 +30,10 @@ def _reconcile_ok_bash(*, image_id=RECONCILE_IMAGE_ID, service="app", container=
     """Identity probes used after a healthy deploy. --format distinguishes
     reconcile inspect from pull_image's existence check."""
     return f'''
+if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then
+  printf '%s\\n' '{{"services":{{"{service}":{{"image":"registry.example.com/ns/demo:abc1234"}}}}}}'
+  exit 0
+fi
 if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then
   printf '{service}\\n'; exit 0
 fi
@@ -2194,7 +2198,7 @@ def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
     res = _run(env)
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
-    assert "no running container" in out
+    assert "running=0 != desired=1" in out
     assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()
     assert "health probe OK" in out
 
@@ -2210,7 +2214,7 @@ def test_pruned_tag_with_drifted_container_redeploys_after_pull(tmp_path):
     log = Path(env["DOCKER_LOG"])
     pulled = tmp_path / "pulled"
     redeployed = tmp_path / "redeployed"
-    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'app\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then printf \'cid-app\\n\'; exit 0; fi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  [ -e "PULLED" ] || exit 1\n  printf \'sha256:new\\n\'; exit 0\nfi\nif [ "$1" = inspect ] && [ "$2" = cid-app ]; then\n  if [ -e "UP" ]; then printf \'sha256:new\\n\'; else printf \'sha256:old\\n\'; fi\n  exit 0\nfi\nif [ "$1" = pull ]; then touch "PULLED"; exit 0; fi\nif [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
+    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'app\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then printf \'%s\\n\' \'{\"services\":{\"app\":{\"image\":\"registry.example.com/ns/demo:abc1234\"}}}\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then printf \'cid-app\\n\'; exit 0; fi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  [ -e "PULLED" ] || exit 1\n  printf \'sha256:new\\n\'; exit 0\nfi\nif [ "$1" = inspect ] && [ "$2" = cid-app ]; then\n  if [ -e "UP" ]; then printf \'sha256:new\\n\'; else printf \'sha256:old\\n\'; fi\n  exit 0\nfi\nif [ "$1" = pull ]; then touch "PULLED"; exit 0; fi\nif [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
     _write_exec(Path(env["DOCKER_BIN"]), script)
     env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
     result = _run(env)
@@ -2232,13 +2236,13 @@ def test_missing_sibling_service_redeploys_even_if_one_container_matches(tmp_pat
     log = Path(env["DOCKER_LOG"])
     pulled = tmp_path / "pulled"
     redeployed = tmp_path / "redeployed"
-    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'web\\nworker\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [ -e "UP" ]; then printf \'cid-web\\ncid-worker\\n\'; exit 0; fi\n  case " $* " in\n    *" worker"*) exit 0 ;;\n    *) printf \'cid-web\\n\'; exit 0 ;;\n  esac\nfi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  printf \'sha256:expected\\n\'; exit 0\nfi\nif [ "$1" = inspect ]; then printf \'sha256:expected\\n\'; exit 0; fi\nif [ "$1" = pull ] || [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
+    script = '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "LOG"\nif [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then printf \'web\\nworker\\n\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then printf \'%s\\n\' \'{\"services\":{\"web\":{\"image\":\"registry.example.com/ns/demo:abc1234\"},\"worker\":{\"image\":\"registry.example.com/ns/demo:abc1234\"}}}\'; exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n  if [ -e "UP" ]; then printf \'cid-web\\ncid-worker\\n\'; exit 0; fi\n  case " $* " in\n    *" worker"*) exit 0 ;;\n    *) printf \'cid-web\\n\'; exit 0 ;;\n  esac\nfi\nif [ "$1" = image ] && [ "$2" = inspect ]; then\n  if [[ "$*" == *"RepoDigests"* ]]; then printf \'registry.example.com/ns/demo@sha256:good\\n\'; exit 0; fi\n  printf \'sha256:expected\\n\'; exit 0\nfi\nif [ "$1" = inspect ]; then printf \'sha256:expected\\n\'; exit 0; fi\nif [ "$1" = pull ] || [ "$1" = tag ]; then exit 0; fi\nif [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "UP"; exit 0; fi\necho "unexpected-docker: $*" >&2\nexit 97\n'.replace("LOG", str(log)).replace("PULLED", str(pulled)).replace("UP", str(redeployed))
     _write_exec(Path(env["DOCKER_BIN"]), script)
     env.update(PULL_RETRIES="1", PULL_RETRY_DELAY="0")
     result = _run(env)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "worker has no running container" in out
+    assert "service worker running=0 != desired=1" in out
     assert "compose up -d" in log.read_text()
 
 
@@ -2289,6 +2293,10 @@ def _mock_docker_reentry_with_missing_sha(log_path: Path, marker: Path, *, pull_
     return f'''#!/bin/bash
 printf '%s\\n' "$*" >> "{log_path}"
 expected_ref="registry.example.com/ns/demo:abc1234"
+if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then
+  printf '%s\\n' '{{"services":{{"app":{{"image":"registry.example.com/ns/demo:abc1234"}}}}}}'
+  exit 0
+fi
 if [ "$1" = compose ] && [ "$2" = config ] && [ "$3" = --services ]; then
   printf '%s\\n' app; exit 0
 fi
@@ -2384,3 +2392,78 @@ def test_promoted_sha_reentry_pull_failure_is_not_success(tmp_path):
     assert receipt["outcome"] == "deploy_failed"
     docker_calls = Path(env["DOCKER_LOG"]).read_text().splitlines()
     assert sum(call.startswith("pull ") for call in docker_calls) == 1
+
+def test_partial_replica_count_redeploys(tmp_path):
+    """deploy.replicas 2 with one running container is not skip-forward."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    marker = str(Path(env["DOCKER_LOG"])) + ".up"
+    docker = Path(env["DOCKER_BIN"])
+    extra = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then\n'
+        '  printf \'%s\\n\' \'{"services":{"app":{"image":"registry.example.com/ns/demo:abc1234","deploy":{"replicas":2}}}}\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n'
+        '  if [ ! -f "' + marker + '" ]; then printf \'cid-app\\n\'; exit 0; fi\n'
+        '  printf \'cid-app\\ncid-app\\n\'; exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "' + marker + '"; fi\n'
+    )
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "running=1 != desired=2" in out
+    assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()
+
+
+def test_sidecar_image_inspect_failure_redeploys(tmp_path):
+    """A sidecar whose image cannot be inspected is not skip-forward."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    docker = Path(env["DOCKER_BIN"])
+    extra = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then\n'
+        '  printf \'%s\\n\' \'{"services":{"app":{"image":"registry.example.com/ns/demo:abc1234"},"redis":{"image":"redis:7-alpine"}}}\'\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" config --services "* ]]; then\n'
+        '  printf \'app\\nredis\\n\'; exit 0\n'
+        'fi\n'
+        'if [ "$1" = image ] && [[ "$*" == *"redis:7-alpine"* ]]; then exit 1; fi\n'
+    )
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "sidecar redis image inspect failed" in out
+    assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()
+
+
+def test_missing_compose_json_model_redeploys(tmp_path):
+    """No rendered compose model means skip-forward is refused."""
+    mock_dir = tmp_path / "bin"
+    mock_dir.mkdir()
+    env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
+    state = Path(env["STATE_DIR"])
+    state.mkdir(parents=True)
+    (state / "last_good_tag").write_text(env["GIT_SHA"] + "\n")
+    docker = Path(env["DOCKER_BIN"])
+    extra = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then exit 1; fi\n'
+    )
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+    result = _run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "compose json model unavailable" in out
+    assert "compose up -d" in Path(env["DOCKER_LOG"]).read_text()

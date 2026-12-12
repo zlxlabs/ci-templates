@@ -1,5 +1,6 @@
 """TDD tests for atomic multi-image release deployment on the SSH host."""
 
+import json
 import os
 import pytest
 import signal
@@ -1966,7 +1967,7 @@ def test_promoted_sha_reentry_redeploys_when_nothing_is_running(tmp_path):
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert "skip forward deploy" not in out
-    assert "no running container" in out
+    assert "running=0 != desired=1" in out
     ups = [line for line in log.read_text().splitlines() if " up -d" in line]
     assert ups, log.read_text()
 
@@ -1984,7 +1985,7 @@ def test_same_sha_exited_container_redeploys(tmp_path):
     result = run(env)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "no running container" in out
+    assert "running=0 != desired=1" in out
     assert any(" up -d" in line for line in log.read_text().splitlines())
 
 
@@ -2001,8 +2002,7 @@ def test_same_sha_mixed_replicas_redeploy(tmp_path):
     result = run(env)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert "running image mismatch" in out
-    assert "cid-stale" in out
+    assert "running=2 != desired=1" in out
     assert any(" up -d" in line for line in log.read_text().splitlines())
 
 
@@ -2304,3 +2304,68 @@ def test_real_compose_warning_is_not_a_service_name(tmp_path):
     assert "UNSET_WARN_VAR" in result.stderr
     assert "warning" in result.stderr.lower()
     assert "UNSET_WARN_VAR" not in "\n".join(services)
+
+
+import json
+
+
+def _replica_model():
+    return json.dumps({"services": {
+        "frontend": {"image": "frontend:__TAG__", "deploy": {"replicas": 2}},
+        "backend": {"image": "backend:__TAG__", "deploy": {"replicas": 2}},
+    }}, separators=(",", ":"))
+
+
+def _prepend_replica_docker(docker, log, *, marker, full):
+    model = log.parent / "replica-model.json"
+    model.write_text(_replica_model())
+    if full:
+        running = '  printf \'cid-%s\\ncid-%s\\n\' "$last" "$last"\n'
+    else:
+        running = (
+            '  if [ -f "' + marker + '" ]; then printf \'cid-%s\\ncid-%s\\n\' "$last" "$last"; '
+            'else printf \'cid-%s\\n\' "$last"; fi\n'
+        )
+    extra = (
+        'if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then\n'
+        '  sed "s/__TAG__/$D3_RELEASE_TAG/g" "' + str(model) + '"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = compose ] && [[ " $* " == *" ps -q --status running"* ]]; then\n'
+        '  last="${@: -1}"\n'
+        '  case "$last" in frontend|backend)\n'
+        + running +
+        '    exit 0 ;;\n'
+        '  esac\n'
+        'fi\n'
+    )
+    if not full:
+        extra += 'if [ "$1" = compose ] && [[ " $* " == *" up -d "* ]]; then touch "' + marker + '"; fi\n'
+    docker.write_text(docker.read_text().replace("#!/bin/bash\n", "#!/bin/bash\n" + extra, 1))
+
+
+def test_same_sha_partial_replicas_redeploy(tmp_path):
+    """Two desired replicas with one running container must be deployed again."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    marker = str(log) + ".up"
+    _prepend_replica_docker(Path(env["DOCKER_BIN"]), log, marker=marker, full=False)
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "running=1 != desired=2" in out
+    assert any(" up -d" in line for line in log.read_text().splitlines())
+
+
+def test_same_sha_full_replica_count_skips_forward(tmp_path):
+    """Two desired replicas with two matching running containers may skip."""
+    env, log = base(tmp_path)
+    assert run(env).returncode == 0
+    _prepend_replica_docker(Path(env["DOCKER_BIN"]), log, marker="", full=True)
+    log.write_text("")
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "skip forward deploy" in out
+    assert not any(" up -d" in line for line in log.read_text().splitlines())

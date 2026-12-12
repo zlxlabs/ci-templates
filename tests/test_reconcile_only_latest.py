@@ -39,6 +39,10 @@ def _reconcile_only_env(
     fail_tag = "1" if tag_fails else "0"
     body = f'''#!/bin/bash
 printf '%s\\n' "$*" >> "{docker_log}"
+if [ "$1" = compose ] && [[ " $* " == *" config --format json"* ]]; then
+  printf '%s\\n' '{{"services":{{"app":{{"image":"registry.example.com/ns/demo:abc1234"}}}}}}'
+  exit 0
+fi
 if [ "$1" = compose ] && [ "$2" = config ] && [ "$3" = --services ]; then
   printf '%s\\n' app; exit 0
 fi

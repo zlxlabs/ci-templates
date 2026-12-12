@@ -474,16 +474,24 @@ reconcile_release_images() {
       }
       [[ -n "$container_id" ]] || continue
       saw_running_for_image=1
-      cid_image_id="$(reconcile_docker inspect "$container_id" --format '{{.Image}}')" || {
-        (( $? == 124 )) && return 1
-        mismatch_details="${mismatch_details}${svc}=${container_id}:<inspect failed>; "
-        continue
-      }
-      if [[ "$cid_image_id" == "$expected_id" ]]; then
-        matched_running=1
-      else
-        mismatch_details="${mismatch_details}${svc}=${container_id}:${cid_image_id}; "
-      fi
+      # A scaled service returns one id per replica. A newline would make
+      # inspect treat the second replica as a format argument.
+      local replica_id replica_rc=0 replica_image_id=""
+      while IFS= read -r replica_id; do
+        [[ -n "$replica_id" ]] || continue
+        replica_rc=0
+        replica_image_id="$(reconcile_docker inspect "$replica_id" --format '{{.Image}}')" || {
+          replica_rc=$?
+          (( replica_rc == 124 )) && return 1
+          mismatch_details="${mismatch_details}${svc}=${replica_id}:<inspect failed>; "
+          continue
+        }
+        if [[ "$replica_image_id" == "$expected_id" ]]; then
+          matched_running=1
+        else
+          mismatch_details="${mismatch_details}${svc}=${replica_id}:${replica_image_id}; "
+        fi
+      done <<< "$container_id"
     done
 
     echo "release image reconcile values:"

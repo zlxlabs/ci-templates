@@ -76,7 +76,7 @@ compose_with_managed_file() {
 # (ci-templates#113 gate: correctness.stale-image-repository).
 rendered_service_image() {
   local config_json="$1" service="$2"
-  RENDERED_SERVICE="$service" python3 -c '
+  RENDERED_SERVICE="$service" python3 -I -c '
 import json, os, sys
 payload = json.load(sys.stdin)
 image = payload["services"][os.environ["RENDERED_SERVICE"]]["image"]
@@ -311,7 +311,7 @@ compose_release() {
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   compose_args+=(--env-file "$ENV_FILE")
   local rendered_images config_rc=0 image_ref found_any line
-  rendered_images="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --images 2>&1)" || config_rc=$?
+  rendered_images="$(cd "$DEPLOY_DIR" && D3_RELEASE_TAG="$tag" "$DOCKER_BIN" "${compose_args[@]}" config --images)" || config_rc=$?
   if (( config_rc != 0 )); then
     log "compose config --images failed; compose up will not run" >&2
     return 1
@@ -485,16 +485,16 @@ release_files_deploy_current() {
   deploy_group "$D3_RELEASE_TAG" "$RELEASE_MANIFEST" "$CURRENT_STAGED"
 }
 
-# last_good_release is a past success, not proof the host still runs it.
-# Skip only when every long-running service has a running container whose
-# image id is the id Compose renders for it. Exited containers and a matching
-# tag string do not count; every replica is checked (ci-templates#144).
+# last_good_release is a past success. Skip only when every long-running
+# service has exactly its desired running replicas, each on the rendered
+# image id. Exited containers and a matching tag string do not count.
 release_running_images_match() {
   local tag="$D3_RELEASE_TAG" compose_args=(compose) services_output="" config_json=""
-  local config_rc=0 model_rc=0 ps_rc=0 inspect_rc=0 svc rendered svc_expected_id
-  local cid cid_image_id cids_output="" ref expected_id i saw=0
-  local -A oneshot_svc=() expected_id_by_ref=()
-  local non_oneshot=() cids=()
+  local config_rc=0 model_rc=0 parse_rc=0 ps_rc=0 inspect_rc=0 running_count=0
+  local svc rendered svc_expected_id cid cid_image_id cids_output="" ref expected_id i
+  local class_svc class_image class_rep model_output=""
+  local -A oneshot_svc=() expected_id_by_ref=() rendered_by_svc=() desired=()
+  local non_oneshot=()
   compose_with_managed_file compose_args
   if [[ -f "$DEPLOY_DIR/.env" ]]; then compose_args+=(--env-file "$DEPLOY_DIR/.env"); fi
   if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then compose_args+=(--env-file "$ENV_FILE"); fi
@@ -528,11 +528,41 @@ release_running_images_match() {
     log "same-SHA running-image check could not render the compose model; redeploying" >&2
     return 1
   fi
+  model_output="$(SERVICES="$(printf '%s\n' "${non_oneshot[@]}")" python3 -I -c '
+import json, os, sys
+def replicas(obj):
+    if (obj.get("deploy") or {}).get("mode") == "global":
+        sys.exit(1)
+    scale, dep = obj.get("scale"), (obj.get("deploy") or {}).get("replicas")
+    for value in (scale, dep):
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            sys.exit(1)
+    if scale is not None and dep is not None and scale != dep:
+        sys.exit(1)
+    return scale if scale is not None else (dep if dep is not None else 1)
+payload = json.load(sys.stdin)
+for svc in filter(None, os.environ["SERVICES"].split("\n")):
+    obj = payload["services"][svc]
+    image = obj.get("image")
+    if not isinstance(image, str) or not image:
+        sys.exit(1)
+    sys.stdout.write(f"{svc}\t{image}\t{replicas(obj)}\n")
+' <<<"$config_json")" || parse_rc=$?
+  if (( parse_rc != 0 )) || [[ -z "$model_output" ]]; then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r class_svc class_image class_rep; do
+    [[ -n "$class_svc" ]] || continue
+    rendered_by_svc["$class_svc"]="$class_image"
+    desired["$class_svc"]="$class_rep"
+  done <<< "$model_output"
+  if [[ "${#rendered_by_svc[@]}" -ne "${#non_oneshot[@]}" ]]; then
+    log "same-SHA running-image check could not render the compose model; redeploying" >&2
+    return 1
+  fi
   for svc in "${non_oneshot[@]}"; do
-    rendered="$(rendered_service_image "$config_json" "$svc")" || {
-      log "same-SHA running-image check could not render ${svc}; redeploying" >&2
-      return 1
-    }
+    rendered="${rendered_by_svc[$svc]}"
     if [[ -n "${expected_id_by_ref[$rendered]+x}" ]]; then
       svc_expected_id="${expected_id_by_ref[$rendered]}"
     else
@@ -551,12 +581,17 @@ release_running_images_match() {
       log "same-SHA running-image check could not list running containers for ${svc}; redeploying" >&2
       return 1
     fi
-    cids=()
-    if [[ -n "$cids_output" ]]; then readarray -t cids <<< "$cids_output"; fi
-    saw=0
-    for cid in "${cids[@]+"${cids[@]}"}"; do
+    running_count=0
+    while IFS= read -r cid; do
+      [[ -n "$cid" ]] && running_count=$((running_count + 1))
+    done <<< "$cids_output"
+    if [[ "$running_count" -ne "${desired[$svc]}" ]]; then
+      log "same-SHA service ${svc} running=${running_count} != desired=${desired[$svc]}; redeploying" >&2
+      return 1
+    fi
+    (( running_count == 0 )) && continue
+    while IFS= read -r cid; do
       [[ -n "$cid" ]] || continue
-      saw=1
       cid_image_id=""
       inspect_rc=0
       cid_image_id="$("$DOCKER_BIN" inspect "$cid" --format '{{.Image}}')" || inspect_rc=$?
@@ -564,15 +599,10 @@ release_running_images_match() {
         log "same-SHA running image mismatch for ${svc}: expected ${rendered} id=${svc_expected_id}, container ${cid} id=${cid_image_id:-inspect-failed}; redeploying" >&2
         return 1
       fi
-    done
-    if (( saw == 0 )); then
-      log "same-SHA service ${svc} has no running container; redeploying" >&2
-      return 1
-    fi
+    done <<< "$cids_output"
   done
   return 0
 }
-
 release_files_skip_forward() {
   [[ "$CURRENT_FILE_STAGE_FAILED" -eq 0 ]] || return 1
   local relpath
