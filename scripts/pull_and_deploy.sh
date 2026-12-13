@@ -2,7 +2,9 @@
 # SSH-side deploy internals for the ci-templates reusable workflow (T4).
 # Inputs come from the environment so build-deploy.yml can export them and
 # tests can inject DOCKER_BIN / CURL_BIN. Exit codes: 0 healthy, 1 probe
-# failed (rolled back), 3 deferred, 4 rollback not proven, 5 reconcile failed.
+# failed / forward deploy failed (see the result receipt's outcome), 3 deferred,
+# 4 rollback not proven, 5 reconcile failed, 6 admission superseded,
+# 7 admission write failed, 8 busy-lock pre-pull failed (nothing touched).
 set -euo pipefail
 
 # --- required inputs ---------------------------------------------------------
@@ -113,8 +115,13 @@ _last_good_copy() {
 _last_good_restore() {
   local restore_rc=0 src
   for src in last_good_tag last_good_digest; do
-    [ -f "$1/$src" ] || continue
-    ( set +e; rm -rf -- "$2/$src" && cp -- "$1/$src" "$2/$src" ) || restore_rc=1
+    if [ -f "$1/$src" ]; then
+      ( set +e; rm -rf -- "$2/$src" && cp -- "$1/$src" "$2/$src" ) || restore_rc=1
+    else
+      # 备份里没有 = 部署前本来就不存在(首次部署)。必须把本次刚写入的新文件一并
+      # 删掉:留着孤立的 tag/digest 会让下一次回滚拿到不成对的锚点(#152)。
+      ( set +e; rm -rf -- "$2/$src" ) || restore_rc=1
+    fi
   done
   [ "$restore_rc" -eq 0 ] || echo "::error::LAST-GOOD-RESTORE-FAILED: tag and digest were not restored together" >&2
   return "$restore_rc"
@@ -182,6 +189,31 @@ write_deploy_result() {
     return 1
   fi
   echo "[deploy][evidence] result-json: ${result}"
+}
+
+# 容器日志与 compose ps 的正文只落主机取证文件(#140)。本脚本的 stdout 会被
+# workflow 原样 print 进公开仓的 Actions 日志,正文里可能有凭据或业务数据。
+# 成功时向 stdout 输出一行 `file=<路径> lines=<行数>`;失败时打 warning 并返回 1,
+# 由调用方降级成 file=unavailable。
+#
+# mktemp 在 umask 077 下原子创建:文件生来就是 0600、名字唯一、绝不覆盖已有文件。
+# (旧实现按秒级时间戳取名再 chmod:同一秒内两次写入互相覆盖,且 chmod 之前有一段
+# 文件权限尚未收紧的窗口。)取证文件不自动清理,由运维按需手动清。
+write_evidence_file() {
+  local kind="$1" content="$2" path="" lines=0
+  mkdir -p -- "$STATE_DIR" 2>/dev/null || true
+  if ! path="$( umask 077; mktemp "${STATE_DIR}/evidence-${kind}-${GIT_SHA}-XXXXXX.log" )"; then
+    echo "::warning::failed to create ${kind} evidence file; its content is withheld from the log" >&2
+    return 1
+  fi
+  if [ -n "$content" ] && ! printf '%s\n' "$content" >> "$path"; then
+    echo "::warning::failed to write ${kind} evidence file" >&2
+    return 1
+  fi
+  if [ -n "$content" ]; then
+    lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
+  fi
+  printf 'file=%s lines=%s' "$path" "$lines"
 }
 
 is_positive_integer() {
@@ -737,7 +769,7 @@ do_deploy() {
   event enter
   mkdir -p "$STATE_DIR"
 
-  local prev_good="" prev_good_digest="" deploy_rc=0 compose_ps container_logs compose_ps_rc=0 container_logs_rc=0
+  local prev_good="" prev_good_digest="" deploy_rc=0 compose_ps container_logs compose_ps_rc=0 container_logs_rc=0 evidence_note=""
   [ -f "$GOOD_TAG_FILE" ] && prev_good="$(cat "$GOOD_TAG_FILE")"
   [ -f "$GOOD_DIGEST_FILE" ] && prev_good_digest="$(cat "$GOOD_DIGEST_FILE")"
   local seed_module="$(dirname -- "${BASH_SOURCE[0]}")/seed_baseline.sh"
@@ -807,7 +839,6 @@ do_deploy() {
     return 0
   else
     log "health probe FAILED for ${GIT_SHA}"
-    echo "[deploy][evidence] compose-ps:"
     compose_ps=""
     compose_ps="$(
       cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
@@ -818,8 +849,8 @@ do_deploy() {
     elif [ "$compose_ps_rc" -ne 0 ]; then
       log "[deploy][evidence] compose-ps failed (rc=${compose_ps_rc})"
     fi
-    printf '%s\n' "$compose_ps" | sed 's/^/[deploy][evidence] /' || true
-    echo "[deploy][evidence] container-logs:"
+    evidence_note="$(write_evidence_file compose-ps "$compose_ps")" || evidence_note="file=unavailable lines=0"
+    echo "[deploy][evidence] compose-ps ${evidence_note} rc=${compose_ps_rc}"
     container_logs=""
     container_logs="$(
       cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
@@ -830,7 +861,8 @@ do_deploy() {
     elif [ "$container_logs_rc" -ne 0 ]; then
       log "[deploy][evidence] container-logs failed (rc=${container_logs_rc})"
     fi
-    printf '%s\n' "$container_logs" | sed 's/^/[deploy][evidence] /' || true
+    evidence_note="$(write_evidence_file container-logs "$container_logs")" || evidence_note="file=unavailable lines=0"
+    echo "[deploy][evidence] container-logs ${evidence_note} rc=${container_logs_rc}"
   fi
 
   if [ -n "$prev_good" ] && [ "$prev_good" != "$GIT_SHA" ]; then
@@ -863,7 +895,13 @@ if [ -n "$BUSY_LOCK_FILE" ]; then
     exit 1
   fi
   # pre-pull outside all locks: shrinks the admission-closed window to seconds
-  pull_image "${ACR_IMAGE}:${GIT_SHA}"
+  # 这一步失败时一行容器都没动。不能交给 set -e 让它以 rc=1 退出——
+  # 1 的语义是「探针门失败/部署失败」,workflow 会据此把一次"根本没开始"的部署
+  # 报成"已回滚"。所以显式用 8 退出,并把话说明白(#147)。
+  if ! pull_image "${ACR_IMAGE}:${GIT_SHA}"; then
+    log "pre-pull of ${ACR_IMAGE}:${GIT_SHA} failed before any lock was taken; 拉取失败,未改动容器"
+    exit 8
+  fi
   if [ ! -e "$BUSY_LOCK_FILE" ]; then
     log "WARN: busy lock file ${BUSY_LOCK_FILE} missing — service side may not hold locks yet; creating it, proceeding WITHOUT drain protection"
     mkdir -p "$(dirname "$BUSY_LOCK_FILE")"

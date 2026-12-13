@@ -942,15 +942,26 @@ def test_rollback_evidence_is_captured_before_redeploy(tmp_path):
     result = _run(env)
 
     assert result.returncode == 1, result.stdout + result.stderr
-    ps_marker = "[deploy][evidence] compose-ps:"
-    logs_marker = "[deploy][evidence] container-logs:"
+    ps_marker = "[deploy][evidence] compose-ps file="
+    logs_marker = "[deploy][evidence] container-logs file="
     rollback_marker = "[deploy] rolling back to previous good tag old1111"
     assert ps_marker in result.stdout
-    assert "[deploy][evidence] new-container running" in result.stdout
     assert logs_marker in result.stdout
-    assert "[deploy][evidence] new-container last-line" in result.stdout
     assert result.stdout.index(ps_marker) < result.stdout.index(logs_marker)
     assert result.stdout.index(logs_marker) < result.stdout.index(rollback_marker)
+    # #140: 取证正文只进主机 STATE_DIR 下的 0600 文件,stdout 会原样进公开仓的
+    # Actions 日志,只能带路径、行数和退出码。
+    ps_line = next(l for l in result.stdout.splitlines() if l.startswith(ps_marker))
+    logs_line = next(l for l in result.stdout.splitlines() if l.startswith(logs_marker))
+    ps_file = Path(ps_line.split("file=", 1)[1].split()[0])
+    logs_file = Path(logs_line.split("file=", 1)[1].split()[0])
+    assert "new-container running" not in result.stdout
+    assert "new-container last-line" not in result.stdout
+    assert "new-container running" in ps_file.read_text()
+    assert "new-container last-line" in logs_file.read_text()
+    for evidence_file in (ps_file, logs_file):
+        assert evidence_file.parent == Path(env["STATE_DIR"])
+        assert stat.S_IMODE(evidence_file.stat().st_mode) == 0o600
 
     docker_log = Path(env["DOCKER_LOG"]).read_text()
     assert "compose logs --tail 100 --no-color" in docker_log
@@ -1822,6 +1833,11 @@ def test_busy_lock_flock_error_fails_without_receipt(tmp_path):
 
 
 def test_busy_lock_prepull_failure_fails_without_receipt(tmp_path):
+    """#147: 预拉取失败必须用独立退出码 8,不能与 rc=1(探针门失败/已回滚)混淆。
+
+    所有锁都没拿就退出了,容器一行没动;workflow 据此报「拉取失败,未改动容器」
+    而不是「已按探针门自动回滚」。
+    """
     mock_dir = tmp_path / "bin"
     mock_dir.mkdir()
     env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
@@ -1837,7 +1853,8 @@ def test_busy_lock_prepull_failure_fails_without_receipt(tmp_path):
 
     result = _run(env)
 
-    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.returncode == 8, result.stdout + result.stderr
+    assert "未改动容器" in result.stdout
     assert not (Path(env["STATE_DIR"]) / "last_deploy_result.json").exists()
     assert "compose up" not in Path(env["DOCKER_LOG"]).read_text()
 

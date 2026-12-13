@@ -603,6 +603,33 @@ probe_release() {
   return 0
 }
 
+# 容器日志与 compose ps 的正文只落主机取证文件(#140)。本脚本的 stdout 会被
+# workflow 原样 print 进公开仓的 Actions 日志,正文里可能有凭据或业务数据。
+# 成功时向 stdout 输出一行 `file=<路径> lines=<行数>`;失败时打 warning 并返回 1,
+# 由调用方降级成 file=unavailable。
+#
+# mktemp 在 umask 077 下原子创建:文件生来就是 0600、名字唯一、绝不覆盖已有文件。
+# 取证文件不自动清理,由运维按需手动清。
+#
+# 与 scripts/pull_and_deploy.sh 的同名函数一致:两个车道本来就各自持有一份
+# log/evidence 逻辑(刻意分叉的两个模板),这里不为了 DRY 新建第三个模块。
+write_evidence_file() {
+  local kind="$1" content="$2" path="" lines=0
+  mkdir -p -- "$STATE_DIR" 2>/dev/null || true
+  if ! path="$( umask 077; mktemp "${STATE_DIR}/evidence-${kind}-${D3_RELEASE_TAG}-XXXXXX.log" )"; then
+    echo "::warning::failed to create ${kind} evidence file; its content is withheld from the log" >&2
+    return 1
+  fi
+  if [[ -n "$content" ]] && ! printf '%s\n' "$content" >> "$path"; then
+    echo "::warning::failed to write ${kind} evidence file" >&2
+    return 1
+  fi
+  if [[ -n "$content" ]]; then
+    lines="$(printf '%s\n' "$content" | wc -l | tr -d ' ')"
+  fi
+  printf 'file=%s lines=%s' "$path" "$lines"
+}
+
 promote() {
   local sha="$1" source="$2"
   mkdir -p "$STATE_DIR" || return 1
@@ -766,7 +793,7 @@ do_release() {
       log "rollback impossible: image set changed since last good release (added: ${added[*]:-none} / removed: ${removed[*]:-none}); manual intervention required, containers left as-is" >&2
     else
       log "rolling back complete image group to ${previous_sha}"
-      local evidence_output evidence_rc evidence_line
+      local evidence_output evidence_rc evidence_note
       evidence_rc=0
       evidence_output="$(cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
         "$DOCKER_BIN" compose ps 2>&1)" || evidence_rc=$?
@@ -775,12 +802,8 @@ do_release() {
       elif (( evidence_rc != 0 )); then
         log "[deploy][evidence] compose-ps failed (rc=${evidence_rc})"
       fi
-      echo "[deploy][evidence] compose-ps rc=${evidence_rc}"
-      if [[ -n "$evidence_output" ]]; then
-        while IFS= read -r evidence_line; do
-          echo "[deploy][evidence] compose-ps ${evidence_line}"
-        done <<< "$evidence_output"
-      fi
+      evidence_note="$(write_evidence_file compose-ps "$evidence_output")" || evidence_note="file=unavailable lines=0"
+      echo "[deploy][evidence] compose-ps ${evidence_note} rc=${evidence_rc}"
 
       evidence_rc=0
       evidence_output="$(cd "$DEPLOY_DIR" && timeout --kill-after=1s "${EVIDENCE_TIMEOUT}s" \
@@ -790,12 +813,8 @@ do_release() {
       elif (( evidence_rc != 0 )); then
         log "[deploy][evidence] container-logs failed (rc=${evidence_rc})"
       fi
-      echo "[deploy][evidence] container-logs rc=${evidence_rc}"
-      if [[ -n "$evidence_output" ]]; then
-        while IFS= read -r evidence_line; do
-          echo "[deploy][evidence] container-logs ${evidence_line}"
-        done <<< "$evidence_output"
-      fi
+      evidence_note="$(write_evidence_file container-logs "$evidence_output")" || evidence_note="file=unavailable lines=0"
+      echo "[deploy][evidence] container-logs ${evidence_note} rc=${evidence_rc}"
 
       # Once rollback starts, a second signal must not interrupt the group
       # transition or leave the host on a half-staged release.
