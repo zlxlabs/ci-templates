@@ -5,6 +5,11 @@
 #
 # SECURITY (A4 / codex#5): secrets are declared EXPLICITLY — no `secrets: inherit`.
 # This workflow can only ever see the 6 secrets below, nothing else in the org.
+#
+# SECURITY (#141): runner-side validation rejects single quote ('), backslash
+# (\), and any control character ([[:cntrl:]], incl. LF/CR/TAB) in every value
+# interpolated into a remote single-quoted SSH command before any ssh/scp call
+# runs (`::error::invalid <field>` + exit 1; raw value is never sent or echoed).
 name: build-deploy
 
 on:
@@ -328,6 +333,17 @@ jobs:
           [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { echo "::error::invalid ssh_user"; exit 1; }
           [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::invalid host"; exit 1; }
 
+          # Reject single quotes, backslashes, and control chars ([[:cntrl:]])
+          # in any value interpolated into a remote single-quoted SSH command
+          # (#141). Never echo the raw value or send it to the remote host.
+          reject_unsafe_remote_value() {
+            local field="$1" value="$2"
+            if [[ "$value" == *"'"* || "$value" == *\\* || "$value" == *[[:cntrl:]]* ]]; then
+              echo "::error::invalid ${field}"
+              exit 1
+            fi
+          }
+
           ACR_IMAGE="${ACR_REGISTRY}/${ACR_NAMESPACE}/${IMAGE_NAME}"
           # opt-in 本地 registry 镜像全路径,组装方式与上面 ACR_IMAGE 完全对称;
           # LOCAL_REGISTRY 为空(默认)时 LOCAL_IMAGE 留空,pull_and_deploy.sh 收到
@@ -371,6 +387,32 @@ jobs:
           REMOTE_INTENT="${REMOTE_DIR}/deferred_intent.sh"
 
           rollback_safety="${ROLLBACK_SAFETY:-safe}"
+          for field in \
+            IMAGE_NAME \
+            ACR_IMAGE \
+            LOCAL_IMAGE \
+            GIT_SHA \
+            DEPLOY_DIR \
+            HEALTHCHECK_URL \
+            HEALTHCHECK_EXPECT_STATUS \
+            HEALTHCHECK_RETRIES \
+            HEALTHCHECK_INTERVAL \
+            HEALTHCHECK_WARMUP \
+            rollback_safety \
+            BUSY_LOCK_FILE \
+            BUSY_LOCK_TIMEOUT \
+            ONESHOT_SERVICES \
+            GITHUB_RUN_NUMBER \
+            GITHUB_RUN_ATTEMPT \
+            GITHUB_RUN_ID \
+            D3_RUN_URL \
+            D3_REPO \
+            NOTIFY_ON_SUCCESS \
+            REMOTE_DIR \
+            REMOTE_SCRIPT \
+            REMOTE_INTENT; do
+            reject_unsafe_remote_value "$field" "${!field-}"
+          done
           case "$rollback_safety" in
             safe)
               DEPLOY_SCRIPT="$RUNNER_TEMP/ci-templates/scripts/pull_and_deploy.sh"
@@ -481,6 +523,7 @@ jobs:
                 'mktemp "$HOME/.d3-converge/bin/.converge.XXXXXX"')" || return 255
               converge_tmp="${converge_tmp%%$'\n'*}"
               [ -n "$converge_tmp" ] || return 255
+              reject_unsafe_remote_value converge_tmp "$converge_tmp"
               scp $SSH_OPTS "$RUNNER_TEMP/ci-templates/scripts/deferred_intent.sh" \
                 "${SSH_USER}@${DEPLOY_HOST}:${REMOTE_INTENT}" || return 255
               scp $SSH_OPTS "$RUNNER_TEMP/ci-templates/scripts/converge/converge.sh" \
