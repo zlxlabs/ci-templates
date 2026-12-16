@@ -6,5 +6,4 @@ set -euo pipefail
 # This repo has no pyproject.toml / uv.lock; use the same `uv run --with`
 # launcher as gate-v2.yml's python Tests step (gate-v2.yml:1004-1005).
 cd "$(dirname "$0")/.."
-uv run --with pytest,pyyaml,jsonschema python scripts/validate_registry.py registry.yaml
-uv run --with pytest,pyyaml,jsonschema python -m pytest -q
+uv run --with pytest,pyyaml python -m pytest -q

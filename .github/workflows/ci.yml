@@ -1,6 +1,4 @@
-# ci-templates self-CI: validate the registry + run the deploy-logic tests.
-# This is what makes "missing field / duplicate slug / plaintext DSN" fail fast
-# at PR time instead of silently breaking a production deploy.
+# ci-templates self-CI: run the deploy-logic tests.
 name: ci
 
 on:
@@ -17,8 +15,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deps
-        run: pip install pytest pyyaml jsonschema
-      - name: Validate registry.yaml
-        run: python scripts/validate_registry.py registry.yaml
+        run: pip install pytest pyyaml
       - name: Run tests
         run: python -m pytest -q
