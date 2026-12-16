@@ -1,6 +1,6 @@
 # ci-templates
 
-舰队级（50+ 自托管服务）的**版本化 GitHub Actions 复用流水线** + **服务清单（registry）单一真相源**。
+舰队级（50+ 自托管服务）的**版本化 GitHub Actions 复用流水线**。真实服务台账由私有运维仓维护。
 
 每个服务的 CI 缩成 ~10 行调用本仓的 `build-deploy.yml`；两条原有 shell 脚本
 （`push_to_acr.sh` / `pull_and_deploy.sh`）变成这条 reusable workflow 的内脏。
@@ -14,17 +14,14 @@
 .github/workflows/
   build-deploy.yml      # 复用流水线 (workflow_call)，每服务 ~10 行调它
   build-deploy-release.yml # 多镜像原子发布（独立接口，不改变单镜像 lane）
-  ci.yml                # 本仓自测：registry 校验 + pytest
+  ci.yml                # 本仓自测：pytest
 scripts/
   push_to_acr.sh        # build + 打 git-SHA 不可变 tag + push ACR
   pull_and_deploy.sh    # SSH 端：flock 锁 + 健康探针 + 失败自动回滚
-  validate_registry.py  # registry.yaml schema + 唯一性 + DSN 明文校验
-registry.schema.json    # registry 契约（JSON Schema draft 2020-12）
-registry.yaml           # 舰队 host→service 单一真相源
 examples/
   caller-workflow.yml   # 服务仓 caller 模板（钉 @v2）
   canary-workflow.yml   # canary 服务模板（钉 @main）
-tests/                  # pytest（schema + 部署逻辑 + workflow 契约）
+tests/                  # pytest（部署逻辑 + workflow 契约）
 ```
 
 ## 多镜像原子发布（release lane）
@@ -606,56 +603,15 @@ running 全景；错误信息同时说明 `last_good_release` **已经**被推�
 | **A3** | 健康探针真定义（endpoint/超时/重试/期望状态/warmup；判健康需 HTTP code 匹配且 curl rc=0），失败 → **自动回滚**；前向 pull/retag/compose up 失败且有 last_good 时走同一套回滚（日志 `rollback triggered by forward deploy failure`）；回滚本身同样受探针门约束，未通过则升级为 `rc=4`；`rollback_safety` 非 `safe` 时守卫跳过自动回滚 | `pull_and_deploy.sh` `health_probe()` / `rollback_to_prev_good()` |
 | **A3** | 健康探针通过后仍需证明本次 SHA 已实际运行：expected SHA image → `latest` → running container image ID 三段对账（持 host 锁，失败 rc=5） | `pull_and_deploy.sh` 对账函数 + `build-deploy.yml` 薄壳 |
 | **A3** | release lane 探针通过后仍需证明每个 long-running declared image 的 running 容器 image ID 与 `<name>:<sha>` 一致（两段，无 `latest`） | `build-deploy-release.yml` 镜像对账 step |
-| **A1** | registry **JSON Schema** + 唯一性约束 + **只存 DSN 引用** → CI fail fast | `registry.schema.json` / `validate_registry.py` |
-
-## registry.yaml 字段清单（D4/D5/D7 共用）
-
-每服务一条，全部必填（校验器强制）：
-
-| 字段 | 说明 | 约束 |
-|------|------|------|
-| `id` | 服务 id（kebab-case），即 ACR image 名 | **唯一**，`^[a-z0-9][a-z0-9-]*$` |
-| `git_url` | 源码仓 URL | `http(s)://` 或 `git@` |
-| `default_branch` | 默认分支 | 非空 |
-| `host` | 部署主机（`~/.ssh/config` 别名） | 非空 |
-| `deploy_dir` | 主机上绝对路径（含 compose） | 绝对路径；`(host, deploy_dir)` **唯一** |
-| `port` | 对外端口 | 1–65535，**唯一** |
-| `glitchtip_project` | GlitchTip 项目名 | 非空 |
-| `sentry_dsn_secret` | DSN 的 **secret 名**（如 `SENTRY_DSN_FOO`） | `^[A-Z][A-Z0-9_]*$`，**绝不存 DSN 明文** |
-| `monitor_slug` | GlitchTip cron monitor slug | **唯一**，kebab-case |
-| `heartbeat_url_secret` | （cron 服务才需）GlitchTip Heartbeat check-in URL 的 **secret 名**（如 `ZLX_HEARTBEAT_URL_FOO`） | `^[A-Z][A-Z0-9_]*$`，**绝不存 URL 明文**；运行时经 `ZLX_HEARTBEAT_URL` 注入 |
-| `tier` | 环境/爆炸半径分层（D7） | enum `dev`/`staging`/`prod` |
-| `rollback_safety` | 回滚是否安全。`safe`（默认）允许自动回滚；`unsafe`/`conditional` 时 `build-deploy.yml` 注入守卫，探针失败与前向部署失败都跳过回滚，结局 `rollback_skipped_<safety>` / `rc=4` | enum `safe`/`unsafe`/`conditional` |
-| `healthcheck_url` | （可选）覆盖默认探针 URL | — |
-
-校验本地跑：
-
-```bash
-python scripts/validate_registry.py registry.yaml
-```
-
-CI 在 PR 时自动跑 —— 漏字段 / 重复 slug / 重复端口 / DSN 明文 一律 **fail fast**。
-
-### 多镜像（release lane）服务怎么登记
-
-registry 仍然**一服务一条**，schema 不变。`id` 的语义是「服务标识」（对多镜像
-服务而言就是 compose 项目本身），**不是** ACR 镜像名——release lane 服务的镜像名
-不来自 registry，而来自 caller 自己声明的 `images_json`（见
-[`examples/release-caller-workflow.yml`](examples/release-caller-workflow.yml)），
-一个服务对应多个镜像，例如 `<id>-backend` / `<id>-frontend`。这是上表
-「`id` 即 ACR image 名」这条假设的**显式例外**：该假设只对单镜像（`build-deploy.yml`）
-服务成立；`healthcheck_url` 同理不适用（release lane 的探针配置在 caller 的
-`probes_json` 里，registry 不重复登记）。`deploy_dir` 仍指向该服务 compose 文件
-所在目录，两条 lane 共用同一套 host/deploy_dir 唯一性约束。
+真实服务台账由私有运维仓维护；部署模板的输入由调用方配置。
 
 ## 测试
 
 ```bash
-pip install pytest pyyaml jsonschema
+pip install pytest pyyaml
 python -m pytest -q
 ```
 
-- `test_registry_schema.py` —— 8 个坏 fixture（缺字段/重复 id/port/slug/路径、DSN 明文、heartbeat 明文、坏 enum）全部报错；好 registry 通过。
 - `test_pull_and_deploy.py` —— flock 并发串行化、不可变 SHA tag、探针失败自动回滚、前向 pull/compose 失败且有 last_good 时同样回滚、回滚后探针、`rc=4` 分流、回滚不提升坏 tag、本地 registry 快速路径 + 不可达时回退 ACR（docker/curl mock，无需真实守护进程）。
 - `test_release_deploy.py` —— release lane 多镜像发布与整组回滚、回滚后探针、`rc=4` 分流（docker/curl mock，无需真实守护进程）。
 - `test_push_to_acr.py` —— ACR SHA tag 只写一次、显式构建参数、存在性探测三态、工具链指纹、本地 registry 双推与 ACR 推送致命语义。
