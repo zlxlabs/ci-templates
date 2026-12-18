@@ -1063,7 +1063,7 @@ printf 'ARGS=%s\\n' "${args[*]}"
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
     assert lines[0] == f"[release][config-override] path={override_name} result=detected-untouched"
-    assert lines[1] == f"ARGS=-f docker-compose.yml -f {override_name}"
+    assert lines[1] == f"ARGS=--project-directory {deploy} -f docker-compose.yml -f {override_name}"
 
 
 def test_report_compose_override_absent_and_precedence(tmp_path):

@@ -73,8 +73,9 @@ find_compose_override() {
 compose_with_managed_file() {
   local -n _compose_args="$1"
   local relpath override
+  [[ -n "${DEPLOY_DIR:-}" ]] || { echo "::error::DEPLOY_DIR required" >&2; return 1; }
   relpath="$(managed_compose_file)" || return 0
-  _compose_args+=(-f "$relpath")
+  _compose_args+=(--project-directory "$DEPLOY_DIR" -f "$relpath")
   if override="$(find_compose_override)"; then
     _compose_args+=(-f "$override")
   fi
