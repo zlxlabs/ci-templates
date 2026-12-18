@@ -56,6 +56,18 @@ managed_compose_file() {
   return 1
 }
 
+# Find the first host-owned compose override file in Compose's precedence order.
+find_compose_override() {
+  local override
+  for override in docker-compose.override.yml docker-compose.override.yaml compose.override.yml compose.override.yaml; do
+    if [[ -f "$DEPLOY_DIR/$override" ]]; then
+      printf '%s\n' "$override"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Name the managed compose file, then re-add a host override. An explicit -f
 # disables Compose's automatic override merge, so the override must be named too.
 compose_with_managed_file() {
@@ -63,12 +75,9 @@ compose_with_managed_file() {
   local relpath override
   relpath="$(managed_compose_file)" || return 0
   _compose_args+=(-f "$relpath")
-  for override in docker-compose.override.yml docker-compose.override.yaml compose.override.yml compose.override.yaml; do
-    if [[ -f "$DEPLOY_DIR/$override" ]]; then
-      _compose_args+=(-f "$override")
-      return 0
-    fi
-  done
+  if override="$(find_compose_override)"; then
+    _compose_args+=(-f "$override")
+  fi
 }
 
 # Rendered image of one service from `docker compose config --format json`.
@@ -234,7 +243,7 @@ install_release_files() {
       echo "[release][config-install] path=$relpath result=not-writable" >&2
       return 1
     fi
-    temp="$parent_real/.${basename}.${sha}.tmp"
+    temp="$parent_real/.${basename}.${sha}.$$.tmp"
     if [[ -e "$temp" || -L "$temp" ]]; then
       echo "[release][config-install] path=$relpath result=not-writable" >&2
       return 1
@@ -311,8 +320,9 @@ find_bound_services() {
 }
 
 report_compose_override() {
-  if [[ -f "$DEPLOY_DIR/docker-compose.override.yml" ]]; then
-    echo "[release][config-override] path=docker-compose.override.yml result=detected-untouched"
+  local override
+  if override="$(find_compose_override)"; then
+    echo "[release][config-override] path=$override result=detected-untouched"
   else
     echo "[release][config-override] path=docker-compose.override.yml result=absent"
   fi
