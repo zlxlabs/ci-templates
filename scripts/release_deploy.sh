@@ -43,7 +43,7 @@ cleanup() {
   # anything real.
   rm -f -- "${STAGING_PREFIX:-}.manifest" "${STAGING_PREFIX:-}.env" "${STAGING_PREFIX:-}.sha" "${STAGING_PREFIX:-}.release" "${STAGING_PREFIX:-}.previous" 2>/dev/null || true
   local staging_dir
-  for staging_dir in "${STAGING_DIRS[@]}"; do rm -rf -- "$staging_dir"; done
+  for staging_dir in "${STAGING_DIRS[@]}"; do rm -rf -- "$staging_dir" && [[ -n "${STATE_DIR:-}" && "${staging_dir%/*}" == "$STATE_DIR"/.release-* ]] && rmdir -- "${staging_dir%/*}" 2>/dev/null || true; done
   # These are exact per-run paths supplied by the workflow; never glob /tmp.
   # The nonce now carries a repo-identity slug ahead of the numeric run fields
   # (P1-1: GITHUB_RUN_ID is only unique within a single repo, not across repos),

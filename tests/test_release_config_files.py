@@ -989,3 +989,157 @@ def test_same_sha_with_managed_config_runs_full_apply_again(tmp_path):
     forced = [line for line in log.read_text().splitlines() if "--force-recreate" in line]
     assert len(forced) == 1
     assert "--force-recreate frontend" in forced[0]
+
+
+def test_cleanup_removes_empty_release_staging_parent_dirs(tmp_path):
+    """cleanup() removes empty .release-<sha>-<pid>/ parent dirs left after rm -rf .../files."""
+    env, log = base(tmp_path)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nginx").mkdir()
+    live_conf = deploy / "nginx" / "nginx.conf"
+    manifest_path, tar_path = normalize_file_package(
+        tmp_path, "abc123456789",
+        b"services:\n  frontend: {}\n  backend: {}\n",
+        b"release config\n",
+    )
+    env.update(RELEASE_MANIFEST=str(manifest_path), RELEASE_FILES_TAR=str(tar_path))
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str(live_conf.resolve()),
+        compose_file=tmp_path / "compose-env.log",
+    )
+
+    first = run(env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    state_dir = Path(env["STATE_DIR"])
+    assert list(state_dir.glob(".release-*")) == []
+    assert (state_dir / "last_good_release").is_file()
+
+    # Rollback also stages into .release-<old_sha>-<pid>/files and must leave no empty parent dir.
+    next_manifest, next_tar = normalize_file_package(
+        tmp_path, "def567890123",
+        b"services:\n  frontend: {}\n  backend: {}\n# next\n",
+        b"next config\n",
+    )
+    env.update(
+        D3_RELEASE_TAG="def567890123",
+        RELEASE_MANIFEST=str(next_manifest),
+        RELEASE_FILES_TAR=str(next_tar),
+    )
+    from test_release_deploy import mock_curl_sequence
+    mock_curl_sequence(Path(env["CURL_BIN"]), ["500", "200"])
+    env["HEALTHCHECK_RETRIES"] = "1"
+    second = run(env)
+    assert second.returncode == 1, second.stdout + second.stderr
+    assert "[release][config-rollback] sha=abc123456789 result=restored" in second.stdout + second.stderr
+    assert list(state_dir.glob(".release-*")) == []
+
+
+@pytest.mark.parametrize(
+    "override_name",
+    [
+        "docker-compose.override.yml",
+        "docker-compose.override.yaml",
+        "compose.override.yml",
+        "compose.override.yaml",
+    ],
+)
+def test_report_compose_override_detects_all_override_filenames(tmp_path, override_name):
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / override_name).write_text("services: {}\n")
+    script = '''source "$1"
+release_files_init
+DEPLOY_DIR="$2"
+FILE_PATHS=(docker-compose.yml)
+report_compose_override
+args=()
+compose_with_managed_file args
+printf 'ARGS=%s\\n' "${args[*]}"
+'''
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(REPO_ROOT / "scripts" / "release_files.sh"), str(deploy)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == f"[release][config-override] path={override_name} result=detected-untouched"
+    assert lines[1] == f"ARGS=-f docker-compose.yml -f {override_name}"
+
+
+def test_report_compose_override_absent_and_precedence(tmp_path):
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    script = '''source "$1"
+release_files_init
+DEPLOY_DIR="$2"
+FILE_PATHS=(docker-compose.yml)
+report_compose_override
+'''
+    absent = subprocess.run(
+        ["bash", "-c", script, "bash", str(REPO_ROOT / "scripts" / "release_files.sh"), str(deploy)],
+        capture_output=True, text=True,
+    )
+    assert absent.returncode == 0, absent.stderr
+    assert absent.stdout.strip() == "[release][config-override] path=docker-compose.override.yml result=absent"
+
+    (deploy / "compose.override.yaml").write_text("services: {}\n")
+    (deploy / "docker-compose.override.yaml").write_text("services: {}\n")
+    precedence = subprocess.run(
+        ["bash", "-c", script, "bash", str(REPO_ROOT / "scripts" / "release_files.sh"), str(deploy)],
+        capture_output=True, text=True,
+    )
+    assert precedence.returncode == 0, precedence.stderr
+    assert precedence.stdout.strip() == "[release][config-override] path=docker-compose.override.yaml result=detected-untouched"
+
+
+def test_install_release_files_ignores_stale_tmp_and_refuses_current_pid_collision(tmp_path):
+    env, log = base(tmp_path)
+    deploy = Path(env["DEPLOY_DIR"])
+    (deploy / "nginx").mkdir()
+    live_conf = deploy / "nginx" / "nginx.conf"
+    live_conf.write_bytes(b"old conf\n")
+    # Simulate leftover temp files from a SIGKILLed previous attempt of the same SHA.
+    (deploy / "nginx" / ".nginx.conf.abc123456789.tmp").write_bytes(b"legacy stale\n")
+    (deploy / "nginx" / ".nginx.conf.abc123456789.999999999.tmp").write_bytes(b"other pid stale\n")
+    manifest_path, tar_path = normalize_file_package(
+        tmp_path, "abc123456789",
+        b"services:\n  frontend: {}\n  backend: {}\n",
+        b"retried conf\n",
+    )
+    env.update(RELEASE_MANIFEST=str(manifest_path), RELEASE_FILES_TAR=str(tar_path))
+    mock_file_install_docker(
+        Path(env["DOCKER_BIN"]), log, str(live_conf.resolve()),
+        compose_file=tmp_path / "compose-env.log",
+    )
+
+    result = run(env)
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "[release][config-install] path=nginx/nginx.conf result=replaced" in out
+    assert live_conf.read_bytes() == b"retried conf\n"
+
+    # Same-PID collision / symlink on the exact temp path must still be refused.
+    staged = tmp_path / "staged"
+    (staged / "nginx").mkdir(parents=True)
+    (staged / "nginx" / "nginx.conf").write_bytes(b"must not overwrite\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep outside\n")
+    guard_script = '''source "$1"
+log() { printf '[release] %s\\n' "$*" >&2; }
+release_files_init
+DEPLOY_DIR="$2"
+FILE_STAGE_DIR="$3"
+FILE_PATHS=(nginx/nginx.conf)
+FILE_MODES=(0644)
+ln -s "$4" "$DEPLOY_DIR/nginx/.nginx.conf.abc123456789.$$.tmp"
+install_release_files abc123456789
+'''
+    refused = subprocess.run(
+        ["bash", "-c", guard_script, "bash", str(REPO_ROOT / "scripts" / "release_files.sh"),
+         str(deploy), str(staged), str(outside)],
+        capture_output=True, text=True,
+    )
+    assert refused.returncode != 0
+    assert "[release][config-install] path=nginx/nginx.conf result=not-writable" in refused.stderr
+    assert live_conf.read_bytes() == b"retried conf\n"
+    assert outside.read_bytes() == b"keep outside\n"
