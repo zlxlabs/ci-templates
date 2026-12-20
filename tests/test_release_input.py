@@ -350,6 +350,44 @@ def test_files_reject_unsafe_paths_and_denylisted_names(tmp_path):
         assert "release input invalid:" in result.stderr
 
 
+def test_files_reject_nested_compose_even_with_root_compose(tmp_path):
+    root_compose = tmp_path / "docker-compose.yml"
+    nested_compose = tmp_path / "deploy" / "docker-compose.yml"
+    root_compose.write_text("services: {}\n")
+    nested_compose.parent.mkdir()
+    nested_compose.write_text("services: {}\n")
+
+    result, _, _ = run_normalizer(
+        tmp_path,
+        valid_images(),
+        files=["docker-compose.yml", "deploy/docker-compose.yml"],
+        repo_root=tmp_path,
+        files_tar_out=tmp_path / "files.tar",
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "must be at repository root" in result.stderr
+    assert "deploy/docker-compose.yml" in result.stderr
+
+
+def test_files_allow_root_compose_with_nested_config(tmp_path):
+    (tmp_path / "docker-compose.yml").write_text("services: {}\n")
+    (tmp_path / "docker-compose.yml").chmod(0o644)
+    (tmp_path / "nginx").mkdir()
+    (tmp_path / "nginx" / "nginx.conf").write_text("worker_processes 1;\n")
+    (tmp_path / "nginx" / "nginx.conf").chmod(0o644)
+
+    result, _, _ = run_normalizer(
+        tmp_path,
+        valid_images(),
+        files=["docker-compose.yml", "nginx/nginx.conf"],
+        repo_root=tmp_path,
+        files_tar_out=tmp_path / "files.tar",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_nonempty_files_require_exactly_one_compose_file(tmp_path):
     (tmp_path / "nginx.conf").write_text("worker_processes 1;\n")
     (tmp_path / "docker-compose.yml").write_text("services: {}\n")
