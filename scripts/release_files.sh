@@ -31,12 +31,15 @@ release_file_path_safe() {
   basename="${parts[${#parts[@]}-1]}"
   case "$basename" in
     .env|ops.env|.d3-release.env|*.env|docker-compose.override.yml|docker-compose.override.yaml|compose.override.yml|compose.override.yaml) return 1 ;;
+    docker-compose.yml|docker-compose.yaml|compose.yml|compose.yaml)
+      [[ "$value" != */* ]] || return 1
+      ;;
   esac
   return 0
 }
 
 is_compose_file_path() {
-  case "${1##*/}" in
+  case "$1" in
     docker-compose.yml|docker-compose.yaml|compose.yml|compose.yaml) return 0 ;;
     *) return 1 ;;
   esac

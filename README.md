@@ -121,8 +121,11 @@ rename 保证原子性）；`last_good_sha` / `last_good_manifest` 是提交后�
 
 值为严格 JSON 数组，元素是仓库相对路径：字符集 `^[A-Za-z0-9._/-]+$`，禁止绝对路径、
 反斜杠、`.` / `..` / 空分量、以 `-` 开头；runner 上源必须是普通文件（符号链接、目录、
-缺失一律拒绝）。非空时**必须恰好包含一个 compose 文件**（basename ∈
-`docker-compose.yml` / `docker-compose.yaml` / `compose.yml` / `compose.yaml`）。全部校验
+缺失一律拒绝）。托管 compose 文件**仅允许位于仓库根目录**，且文件名只能是
+`docker-compose.yml`、`docker-compose.yaml`、`compose.yml` 或 `compose.yaml`；
+`deploy/docker-compose.yml` 等子目录 compose 即使 basename 命中也会拒绝。非空时**必须恰好包含一个根目录 compose 文件**。
+全组织当前仅有 2 个 `build-deploy-release.yml` 调用方，0 个仓库使用子目录 compose；不支持把子目录 compose
+自动迁移到根目录。全部校验
 在构建前由 `normalize_release.py`（`--files-json`）fail-loud，上限：单文件 ≤ 1 MiB、
 合计 ≤ 4 MiB、最多 32 个（`MAX_FILE_COUNT`）——这是防把 runner 凭据目录打进发布包，
 不是业务配额。

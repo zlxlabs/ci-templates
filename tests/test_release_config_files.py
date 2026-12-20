@@ -88,6 +88,53 @@ exit 0
     )
 
 
+def test_bash_rejects_nested_compose_paths_and_accepts_root_compose(tmp_path):
+    script = """
+source "$1"
+release_file_path_safe "$2"
+"""
+    release_files = REPO_ROOT / "scripts" / "release_files.sh"
+    for relpath in ("deploy/docker-compose.yml", "nested/compose.yaml"):
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", str(release_files), relpath],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0, relpath
+
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(release_files), "docker-compose.yml"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(release_files), "nginx/nginx.conf"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    compose_script = """
+source "$1"
+is_compose_file_path "$2"
+"""
+    for relpath in ("deploy/docker-compose.yml", "nested/compose.yaml"):
+        result = subprocess.run(
+            ["bash", "-c", compose_script, "bash", str(release_files), relpath],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0, relpath
+    result = subprocess.run(
+        ["bash", "-c", compose_script, "bash", str(release_files), "docker-compose.yml"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_real_normalizer_tar_installs_and_verifies_files_and_recreates_only_bound_service(tmp_path):
     env, log = base(tmp_path)
     deploy = Path(env["DEPLOY_DIR"])
@@ -801,10 +848,10 @@ printf 'SERVICES=%s\\n' "${FORCE_RECREATE_SERVICES[*]}"
 
 
 def _normalize_nested_compose(tmp_path, sha, nested_bytes):
-    """Real normalizer package whose only compose file lives under nested/."""
+    """Real normalizer package whose compose file lives at repository root."""
     root = tmp_path / f"caller-{sha}"
     # install(1) sets the mode explicitly, independent of the host umask (#142).
-    subprocess.run(["install", "-Dm", "0644", "/dev/stdin", str(root / "nested" / "compose.yaml")], input=nested_bytes, check=True)
+    subprocess.run(["install", "-Dm", "0644", "/dev/stdin", str(root / "compose.yaml")], input=nested_bytes, check=True)
     manifest_path = tmp_path / f"{sha}.nested.manifest"
     tar_path = tmp_path / f"{sha}.nested.files.tar"
     result = subprocess.run(
@@ -815,7 +862,7 @@ def _normalize_nested_compose(tmp_path, sha, nested_bytes):
                 {"image_name": "backend", "build_context": ".", "dockerfile": "Dockerfile"},
             ]),
             "--probes-json", json.dumps([{"url": "http://localhost/frontend", "expect_status": 200}]),
-            "--files-json", json.dumps(["nested/compose.yaml"]),
+            "--files-json", json.dumps(["compose.yaml"]),
             "--repo-root", str(root),
             "--files-tar-out", str(tar_path),
             "--manifest-out", str(manifest_path),
@@ -898,15 +945,14 @@ exit 0
 
 
 def test_managed_nested_compose_file_is_the_file_compose_applies(tmp_path):
-    """F2: the compose file whose bytes were verified is the file Compose reads.
+    """F2: the root compose file whose bytes were verified is the file Compose reads.
 
-    The packaged file is nested/compose.yaml (MODE=packaged). The deploy root already
+    The packaged file is compose.yaml (MODE=packaged). The deploy root already
     holds compose.yaml (MODE=host). Applying the release must resolve MODE=packaged,
-    not the auto-discovered host file.
+    not an auto-discovered host file.
     """
     env, log = base(tmp_path)
     deploy = Path(env["DEPLOY_DIR"])
-    (deploy / "nested").mkdir()
     (deploy / "compose.yaml").write_text("services:\n  backend:\n    environment:\n      MODE: host\n")
     manifest_path, tar_path = _normalize_nested_compose(
         tmp_path, "abc123456789",
@@ -919,7 +965,7 @@ def test_managed_nested_compose_file_is_the_file_compose_applies(tmp_path):
     result = run(env)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-    assert (deploy / "nested" / "compose.yaml").read_bytes().endswith(b"MODE: packaged\n")
+    assert (deploy / "compose.yaml").read_bytes().endswith(b"MODE: packaged\n")
     resolved = model_log.read_text().splitlines()
     assert resolved and set(resolved) == {"MODE=packaged EXTRA=absent"}
     applied = [
@@ -927,14 +973,13 @@ def test_managed_nested_compose_file_is_the_file_compose_applies(tmp_path):
         if line.startswith("compose ") and (" up -d" in line or " config " in line)
     ]
     assert applied, out
-    assert all(" -f nested/compose.yaml" in line or " --file nested/compose.yaml" in line for line in applied)
+    assert all(" -f compose.yaml" in line or " --file compose.yaml" in line for line in applied)
 
 
 def test_managed_compose_file_keeps_host_override(tmp_path):
     """An explicit -f must not drop the host override Compose used to merge."""
     env, log = base(tmp_path)
     deploy = Path(env["DEPLOY_DIR"])
-    (deploy / "nested").mkdir()
     (deploy / "compose.override.yaml").write_text(
         "services:\n  backend:\n    environment:\n      EXTRA: from-override\n"
     )
@@ -955,7 +1000,7 @@ def test_managed_compose_file_keeps_host_override(tmp_path):
     ]
     assert applied, out
     assert all(
-        " -f nested/compose.yaml -f compose.override.yaml" in line for line in applied
+        " -f compose.yaml -f compose.override.yaml" in line for line in applied
     ), applied
     assert set(model_log.read_text().splitlines()) == {"MODE=packaged EXTRA=from-override"}
 
