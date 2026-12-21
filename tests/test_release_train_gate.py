@@ -162,6 +162,8 @@ def test_actual_workflow_environment(tmp_path):
 def test_workflow_contract():
     workflow = yaml.safe_load((ROOT / '.github/workflows/release-train-gate.yml').read_text())
     call = workflow.get('on', workflow.get(True))['workflow_call']
+    assert call['inputs']['environment'] == {'type': 'string', 'required': False, 'default': ''}
+    assert workflow['jobs']['gate']['environment'] == '${{ inputs.environment }}'
     assert set(call['outputs']) == {'should_deploy', 'target_sha', 'reason'}
     step = workflow['jobs']['gate']['steps'][-1]
     assert step['run'] == 'python3 scripts/release_train_gate.py'
