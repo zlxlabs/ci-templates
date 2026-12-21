@@ -22,6 +22,61 @@ grep -nE '^[[:space:]]*image:' docker-compose.yml
 
 ## 2. 定风险与发布触发
 
+发布按风险分三档：高风险（共享基础设施、钱、鉴权或启动迁移）只允许用户手动触发；高频合并且重启有感的服务可用定时发布列车；轻量无状态服务可在主干全量验证通过后自动上线。系列 PR 在途时暂停自动部署。列车读取最近 20 次主干 push 验证中的最新成功 SHA；HEAD 未绿时会告警并可能部署较旧的绿版本。`last_good_tag` 只是部署记录，不是运行态健康证明；同 SHA 跳过不会重新对账。
+
+以下是二档示例（试点时两个 `@v2` 和 `ci_templates_ref` 一起改为 `main`；推广前必须真机验证）。caller 必须具备 `actions: read`、`contents: read` 权限，验证 workflow 必须在 main 的 push 上运行。人工紧急强制发布会绕过 CI 检查，仅限用户手动触发。
+
+```yaml
+name: deploy-train
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: deploy-<service>
+  cancel-in-progress: false
+jobs:
+  gate:
+    uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2
+    with:
+      verify_workflow: ci.yml
+      host: example.tailnet
+      ssh_user: deploy
+      deploy_dir: /srv/app
+      ci_templates_ref: v2
+      force_deploy: ${{ github.event_name == 'workflow_dispatch' && inputs.force_deploy || false }}
+    secrets:
+      SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+  deploy:
+    needs: gate
+    if: ${{ needs.gate.outputs.should_deploy == 'true' }}
+    uses: zlxlabs/ci-templates/.github/workflows/build-deploy.yml@v2
+    with:
+      deploy_sha: ${{ needs.gate.outputs.target_sha }}
+      image_name: app
+      host: example.tailnet
+      ssh_user: deploy
+      deploy_dir: /srv/app
+      healthcheck_url: <http-health-url>
+      ci_templates_ref: v2
+    secrets:
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+      SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      CI_TEMPLATES_PAT: ${{ secrets.CI_TEMPLATES_PAT }}
+```
+
 满足以下任一项即为**高风险**：关键共享基础设施（例如全舰队凭据都经过的 key-proxy）；涉及资金或鉴权；启动时执行数据库迁移或改变表结构。其余低风险且无状态的内部服务可以 push 到默认分支自动部署。判断依据不明时按高风险处理。
 
 低风险 caller：把 `main` 换成业务仓真实默认分支名（例如 `master`）；其余参数按第 4 步核实。
