@@ -23,6 +23,10 @@ on:
       ci_templates_ref:
         type: string
         default: v2
+      environment:
+        type: string
+        required: false
+        default: ""
       force_deploy:
         type: boolean
         default: false
@@ -45,6 +49,7 @@ permissions:
   actions: read
 jobs:
   gate:
+    environment: ${{ inputs.environment }}
     env:
       TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
     runs-on: ${{ inputs.runner == 'self' && fromJSON('["self-hosted","linux","x64","ci"]') || fromJSON('["ubuntu-latest"]') }}
