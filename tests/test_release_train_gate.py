@@ -29,8 +29,10 @@ def test_selection(tmp_path, monkeypatch, runs, tag, force, expected):
            'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': 'ci.yml', 'BRANCH': 'main',
            'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_TOKEN': 'token', 'GITHUB_OUTPUT': str(output)}
     monkeypatch.setattr(train.os, 'environ', env)
-    response = io.BytesIO(json.dumps({'workflow_runs': runs}).encode())
-    with patch.object(train.urllib.request, 'urlopen', return_value=response), patch.object(train.subprocess, 'run') as ssh:
+    def response(request, **kwargs):
+        payload = {'status': 'identical'} if '/compare/' in request.full_url else {'workflow_runs': runs}
+        return io.BytesIO(json.dumps(payload).encode())
+    with patch.object(train.urllib.request, 'urlopen', side_effect=response), patch.object(train.subprocess, 'run') as ssh:
         ssh.return_value.stdout = tag
         assert train.main() == 0
     lines = output.read_text().splitlines()
@@ -48,8 +50,9 @@ def test_failures_and_old_green(tmp_path, monkeypatch, capsys):
     with patch.object(train.urllib.request, 'urlopen', side_effect=OSError('offline')):
         assert train.main() == 1
         assert 'release_train_api_failed' in capsys.readouterr().err
-    def response(*args, **kwargs):
-        return io.BytesIO(json.dumps({'workflow_runs': [{'conclusion': 'success', 'head_sha': SHA}]}).encode())
+    def response(request, **kwargs):
+        payload = {'status': 'ahead'} if '/compare/' in request.full_url else {'workflow_runs': [{'conclusion': 'success', 'head_sha': SHA}]}
+        return io.BytesIO(json.dumps(payload).encode())
     with patch.object(train.urllib.request, 'urlopen', side_effect=response), patch.object(train.subprocess, 'run', side_effect=OSError('offline')):
         assert train.main() == 1
         captured = capsys.readouterr()
@@ -64,6 +67,62 @@ def test_failures_and_old_green(tmp_path, monkeypatch, capsys):
     with patch.object(train.urllib.request, 'urlopen', side_effect=response), patch.object(train.subprocess, 'run', side_effect=train.subprocess.CalledProcessError(255, 'ssh')):
         assert train.main() == 1
         assert 'release_train_host_check_failed' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('tag,status,expected,warning', [
+    ('b' * 12, 'behind', 'already_deployed', True),
+    ('b' * 12, 'identical', 'already_deployed', False),
+    ('b' * 12, 'ahead', 'new_green_sha', False),
+    ('b' * 12, 'diverged', None, False),
+    ('invalid', 'ahead', None, False),
+    ('b' * 12, 'error', None, False),
+])
+def test_deployed_relationship(tmp_path, monkeypatch, capsys, tag, status, expected, warning):
+    env = {'GITHUB_SHA': SHA, 'FORCE_DEPLOY': 'false', 'HOST': 'host', 'SSH_USER': 'deploy',
+           'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': 'ci.yml', 'BRANCH': 'main',
+           'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_TOKEN': 'token', 'GITHUB_OUTPUT': str(tmp_path / 'out')}
+    monkeypatch.setattr(train.os, 'environ', env)
+    def response(request, **kwargs):
+        url = request.full_url
+        if '/actions/' in url:
+            data = {'workflow_runs': [{'conclusion': 'success', 'head_sha': SHA}]}
+        elif f'{SHA}...{SHA}' in url:
+            data = {'status': 'identical'}
+        else:
+            assert f'{tag}...{SHA}' in url
+            if status == 'error':
+                raise OSError('offline')
+            data = {'status': status}
+        return io.BytesIO(json.dumps(data).encode())
+    with patch.object(train.urllib.request, 'urlopen', side_effect=response), patch.object(train.subprocess, 'run') as ssh:
+        ssh.return_value.stdout = tag
+        assert train.main() == (0 if expected else 1)
+    captured = capsys.readouterr()
+    assert ('release_train_deployed_ahead_of_green' in captured.out) == warning
+    if expected:
+        assert (tmp_path / 'out').read_text() == f"should_deploy={'true' if expected == 'new_green_sha' else 'false'}\ntarget_sha={SHA if expected == 'new_green_sha' else ''}\nreason={expected}\n"
+    else:
+        assert 'release_train_compare_failed' in captured.err
+        assert not (tmp_path / 'out').exists()
+
+
+def test_orphan_green_skipped(tmp_path, monkeypatch):
+    orphan = 'c' * 40
+    env = {'GITHUB_SHA': SHA, 'FORCE_DEPLOY': 'false', 'HOST': 'host', 'SSH_USER': 'deploy',
+           'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': 'ci.yml', 'BRANCH': 'main',
+           'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_TOKEN': 'token', 'GITHUB_OUTPUT': str(tmp_path / 'out')}
+    monkeypatch.setattr(train.os, 'environ', env)
+    def response(request, **kwargs):
+        if '/actions/' in request.full_url:
+            data = {'workflow_runs': [{'conclusion': 'success', 'head_sha': x} for x in (orphan, SHA)]}
+        else:
+            data = {'status': 'diverged' if orphan in request.full_url else 'identical'}
+        return io.BytesIO(json.dumps(data).encode())
+    with patch.object(train.urllib.request, 'urlopen', side_effect=response) as api, patch.object(train.subprocess, 'run') as ssh:
+        ssh.return_value.stdout = ''
+        assert train.main() == 0
+        assert api.call_count == 3
+    assert f'target_sha={SHA}' in (tmp_path / 'out').read_text()
 
 
 @pytest.mark.parametrize('key,value', [('DEPLOY_DIR', '..'), ('DEPLOY_DIR', '/srv/../etc'), ('DEPLOY_DIR', "/srv/'bad"), ('HOST', 'bad host'), ('BRANCH', "main'"), ('VERIFY_WORKFLOW', 'ci\\\\bad'), ('SSH_USER', '-bad')])

@@ -39,13 +39,18 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: deploy-<service>
+  cancel-in-progress: false
 jobs:
   gate:
     uses: zlxlabs/ci-templates/.github/workflows/release-train-gate.yml@v2
     with:
       verify_workflow: ci.yml
       host: example.tailnet
+      ssh_user: deploy
       deploy_dir: /srv/app
+      ci_templates_ref: v2
       force_deploy: ${{ github.event_name == 'workflow_dispatch' && inputs.force_deploy || false }}
     secrets:
       SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
@@ -59,7 +64,10 @@ jobs:
       deploy_sha: ${{ needs.gate.outputs.target_sha }}
       image_name: app
       host: example.tailnet
+      ssh_user: deploy
       deploy_dir: /srv/app
+      healthcheck_url: <http-health-url>
+      ci_templates_ref: v2
     secrets:
       ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
       ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
