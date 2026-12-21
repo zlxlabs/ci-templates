@@ -42,6 +42,28 @@ def test_selection(tmp_path, monkeypatch, runs, tag, force, expected):
     assert ssh.called == (bool(runs) and force == 'false')
 
 
+@pytest.mark.parametrize('tag,status,expected,warning', [
+    ('', None, 'new_green_sha', False),
+    (SHA[:12], None, 'already_deployed', False),
+    ('b' * 12, 'behind', 'already_deployed', True),
+])
+def test_empty_verify_workflow(tmp_path, monkeypatch, capsys, tag, status, expected, warning):
+    env = {'GITHUB_SHA': SHA, 'FORCE_DEPLOY': 'false', 'HOST': 'host', 'SSH_USER': 'deploy',
+           'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': '', 'BRANCH': 'main',
+           'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_TOKEN': 'token', 'GITHUB_OUTPUT': str(tmp_path / 'out')}
+    monkeypatch.setattr(train.os, 'environ', env)
+    def response(request, **kwargs):
+        assert f'/compare/{tag}...{SHA}' in request.full_url
+        return io.BytesIO(json.dumps({'status': status}).encode())
+    with patch.object(train.urllib.request, 'urlopen', side_effect=response) as api, patch.object(train.subprocess, 'run') as ssh:
+        ssh.return_value.stdout = tag
+        assert train.main() == 0
+        assert ssh.call_count == 1
+        assert api.call_count == (1 if status else 0)
+    assert (tmp_path / 'out').read_text() == f"should_deploy={'true' if expected == 'new_green_sha' else 'false'}\ntarget_sha={SHA if expected == 'new_green_sha' else ''}\nreason={expected}\n"
+    assert ('release_train_deployed_ahead_of_green' in capsys.readouterr().out) == warning
+
+
 def test_failures_and_old_green(tmp_path, monkeypatch, capsys):
     env = {'GITHUB_SHA': 'b' * 40, 'FORCE_DEPLOY': 'false', 'HOST': 'host', 'SSH_USER': 'deploy',
            'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': 'ci.yml', 'BRANCH': 'main',
@@ -162,6 +184,7 @@ def test_actual_workflow_environment(tmp_path):
 def test_workflow_contract():
     workflow = yaml.safe_load((ROOT / '.github/workflows/release-train-gate.yml').read_text())
     call = workflow.get('on', workflow.get(True))['workflow_call']
+    assert call['inputs']['verify_workflow'] == {'type': 'string', 'required': False, 'default': ''}
     assert call['inputs']['environment'] == {'type': 'string', 'required': False, 'default': ''}
     assert workflow['jobs']['gate']['environment'] == '${{ inputs.environment }}'
     assert set(call['outputs']) == {'should_deploy', 'target_sha', 'reason'}

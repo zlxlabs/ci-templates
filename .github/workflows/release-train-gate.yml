@@ -4,7 +4,8 @@ on:
     inputs:
       verify_workflow:
         type: string
-        required: true
+        required: false
+        default: ""
       branch:
         type: string
         default: main
