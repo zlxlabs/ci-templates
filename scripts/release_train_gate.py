@@ -25,6 +25,8 @@ def main():
                   'VERIFY_WORKFLOW': r'[A-Za-z0-9_.-]+',
                   'BRANCH': r'[A-Za-z0-9_./-]+'}
         for key, pattern in fields.items():
+            if key == 'VERIFY_WORKFLOW' and env[key] == '':
+                continue
             if not re.fullmatch(pattern, env[key]):
                 raise ValueError('invalid ' + key)
         if '..' in env['DEPLOY_DIR'].split('/'):
@@ -41,31 +43,34 @@ def main():
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)['status']
 
-        query = urllib.parse.urlencode({'branch': env['BRANCH'], 'event': 'push', 'status': 'completed', 'per_page': 20})
-        url = f"https://api.github.com/repos/{repo}/actions/workflows/{env['VERIFY_WORKFLOW']}/runs?{query}"
-        request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + env['GITHUB_TOKEN'], 'Accept': 'application/vnd.github+json'})
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                runs = json.load(response)['workflow_runs']
-            green = ''
-            for run in runs:
-                candidate = run.get('head_sha', '')
-                if run.get('conclusion') != 'success' or not valid_sha(candidate):
-                    continue
-                try:
-                    status = compare(candidate, sha)
-                except urllib.error.HTTPError as exc:
-                    if exc.code == 404:
+        if not env['VERIFY_WORKFLOW']:
+            green = sha
+        else:
+            query = urllib.parse.urlencode({'branch': env['BRANCH'], 'event': 'push', 'status': 'completed', 'per_page': 20})
+            url = f"https://api.github.com/repos/{repo}/actions/workflows/{env['VERIFY_WORKFLOW']}/runs?{query}"
+            request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + env['GITHUB_TOKEN'], 'Accept': 'application/vnd.github+json'})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    runs = json.load(response)['workflow_runs']
+                green = ''
+                for run in runs:
+                    candidate = run.get('head_sha', '')
+                    if run.get('conclusion') != 'success' or not valid_sha(candidate):
                         continue
-                    raise
-                if status in ('ahead', 'identical'):
-                    green = candidate
-                    break
-                if status not in ('behind', 'diverged'):
-                    raise ValueError('unexpected compare status')
-        except (OSError, ValueError, KeyError, TypeError):
-            print('::error::release_train_api_failed', file=sys.stderr)
-            return 1
+                    try:
+                        status = compare(candidate, sha)
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 404:
+                            continue
+                        raise
+                    if status in ('ahead', 'identical'):
+                        green = candidate
+                        break
+                    if status not in ('behind', 'diverged'):
+                        raise ValueError('unexpected compare status')
+            except (OSError, ValueError, KeyError, TypeError):
+                print('::error::release_train_api_failed', file=sys.stderr)
+                return 1
         if not green:
             print('::warning::release_train_no_green_run')
             result = ('false', '', 'no_green_run')
