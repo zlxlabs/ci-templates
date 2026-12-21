@@ -1,0 +1,87 @@
+name: release-train-gate
+on:
+  workflow_call:
+    inputs:
+      verify_workflow:
+        type: string
+        required: true
+      branch:
+        type: string
+        default: main
+      host:
+        type: string
+        required: true
+      ssh_user:
+        type: string
+        default: deploy
+      deploy_dir:
+        type: string
+        required: true
+      runner:
+        type: string
+        default: self
+      ci_templates_ref:
+        type: string
+        default: v2
+      force_deploy:
+        type: boolean
+        default: false
+    secrets:
+      SSH_DEPLOY_KEY:
+        required: true
+      KNOWN_HOSTS:
+        required: true
+      TS_AUTHKEY:
+        required: false
+    outputs:
+      should_deploy:
+        value: ${{ jobs.gate.outputs.should_deploy }}
+      target_sha:
+        value: ${{ jobs.gate.outputs.target_sha }}
+      reason:
+        value: ${{ jobs.gate.outputs.reason }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gate:
+    env:
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+    runs-on: ${{ inputs.runner == 'self' && fromJSON('["self-hosted","linux","x64","ci"]') || fromJSON('["ubuntu-latest"]') }}
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+      target_sha: ${{ steps.gate.outputs.target_sha }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: zlxlabs/ci-templates
+          ref: ${{ inputs.ci_templates_ref }}
+          persist-credentials: false
+      - name: Join tailnet
+        if: ${{ !inputs.force_deploy && inputs.runner == 'hosted' && env.TS_AUTHKEY != '' }}
+        uses: tailscale/github-action@4e4c49acaa9818630ce0bd7a564372c17e33fb4d # v2
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+      - name: Set up SSH
+        if: ${{ !inputs.force_deploy }}
+        env:
+          SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_DEPLOY_KEY" > ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_deploy ~/.ssh/known_hosts
+      - name: Select release
+        id: gate
+        env:
+          VERIFY_WORKFLOW: ${{ inputs.verify_workflow }}
+          BRANCH: ${{ inputs.branch }}
+          HOST: ${{ inputs.host }}
+          SSH_USER: ${{ inputs.ssh_user }}
+          DEPLOY_DIR: ${{ inputs.deploy_dir }}
+          FORCE_DEPLOY: ${{ inputs.force_deploy }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_train_gate.py

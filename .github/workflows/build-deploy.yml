@@ -15,6 +15,10 @@ name: build-deploy
 on:
   workflow_call:
     inputs:
+      deploy_sha:
+        type: string
+        required: false
+        default: ""
       image_name:
         description: "ACR image name == registry service id"
         required: true
@@ -181,9 +185,15 @@ jobs:
     # `hosted` falls back to GitHub-hosted `ubuntu-latest`.
     runs-on: ${{ inputs.runner == 'self' && fromJSON('["self-hosted","linux","x64","ci"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
+      - name: Validate deploy SHA
+        env:
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+        run: |
+          [[ -z "$DEPLOY_SHA" || "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::invalid deploy_sha'; exit 1; }
       - name: Checkout caller repo
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          ref: ${{ inputs.deploy_sha }}
           persist-credentials: false
 
       - name: Checkout ci-templates (deploy scripts)
@@ -210,7 +220,11 @@ jobs:
 
       - name: Resolve git SHA (immutable tag)
         id: sha
-        run: echo "git_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+        env:
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+        run: |
+          DEPLOY_SHA="${DEPLOY_SHA:-$GITHUB_SHA}"
+          echo "git_sha=${DEPLOY_SHA::12}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to ACR
         # P1-A (codex review round 5, closed out on coordinator direction):
