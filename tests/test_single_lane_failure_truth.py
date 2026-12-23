@@ -167,7 +167,13 @@ def _write_systemctl_fake(mock_dir: Path) -> None:
 printf '%s\\n' "$*" >> "{log}"
 case "$1" in
   is-active) exit "${{TIMER_RC:-0}}" ;;
-  show) printf '%s\\n' "${{SERVICE_RESULT:-success}}"; exit 0 ;;
+  show)
+    case "$*" in
+      *ExecMainStartTimestampMonotonic*) printf '%s\\n' "${{EXEC_MAIN_START_US-1700000000000000}}" ;;
+      *) printf '%s\\n' "${{SERVICE_RESULT:-success}}" ;;
+    esac
+    exit 0
+    ;;
 esac
 exit 1
 """
@@ -218,27 +224,31 @@ def _run_converge_fragment(tmp_path: Path, fragment: str, **env_extra) -> tuple[
 
 
 @pytest.mark.parametrize(
-    ("timer_rc", "service_result", "expected"),
+    ("timer_rc", "service_result", "exec_main_start_us", "expected"),
     [
-        ("0", "success", "[deploy][evidence] converge: active"),
-        ("0", "failed", "[deploy][evidence] converge: inactive"),
-        ("1", "success", "[deploy][evidence] converge: inactive"),
+        ("0", "success", "1700000000000000", "[deploy][evidence] converge: active"),
+        ("0", "failed", "1700000000000000", "[deploy][evidence] converge: inactive"),
+        ("1", "success", "1700000000000000", "[deploy][evidence] converge: inactive"),
+        ("0", "success", "0", "[deploy][evidence] converge: inactive"),
+        ("0", "success", "", "[deploy][evidence] converge: inactive"),
     ],
     ids=[
         "timer-and-service-ok",
         "timer-ok-service-failed",
         "timer-inactive",
+        "service-never-ran",
+        "service-run-timestamp-empty",
     ],
 )
 def test_converge_is_active_only_when_timer_and_service_both_prove_it(
-    tmp_path, timer_rc, service_result, expected
+    tmp_path, timer_rc, service_result, exec_main_start_us, expected
 ):
-    """timer 只是"会不会被拉起";service 的 Result 才是"上一轮收敛成没成"。
+    """timer、上轮 Result 与启动时间戳共同证明 converge 已实际运行。
 
     只看 timer 会漏掉"timer 在转,但每轮收敛都失败"的现场,把延期部署报成
-    "会自动收敛,不用管",这正是 #146。
-    #173 撤回时间戳检查：systemd 对运行中的 Type=oneshot 清零该时间戳，
-    首次验证前移至 scripts/converge/README.md 的安装命令。
+    "会自动收敛,不用管",这正是 #146。#173 使用 ExecMainStartTimestampMonotonic：
+    它在 activating/start 与已完成时均非 0，从未运行时才为 0；不再使用运行中
+    会被 systemd 清零的 ExecMainExitTimestampMonotonic。
     """
     fragment = _converge_fragment(tmp_path)
     out, systemctl_log = _run_converge_fragment(
@@ -246,18 +256,24 @@ def test_converge_is_active_only_when_timer_and_service_both_prove_it(
         fragment,
         TIMER_RC=timer_rc,
         SERVICE_RESULT=service_result,
+        EXEC_MAIN_START_US=exec_main_start_us,
     )
 
     assert out == expected, out
     assert CONVERGE_TIMER in systemctl_log
-    # timer 不活跃时短路；不查询内部退出时间戳。
+    # 按 && 短路顺序查询；绝不查询运行中会清零的退出时间戳。
     result_call = f"show {CONVERGE_SERVICE} -p Result --value"
-    ran_at_call = f"show {CONVERGE_SERVICE} -p ExecMainExitTimestampMonotonic --value"
+    started_at_call = f"show {CONVERGE_SERVICE} -p ExecMainStartTimestampMonotonic --value"
+    exited_at_call = f"show {CONVERGE_SERVICE} -p ExecMainExitTimestampMonotonic --value"
     if timer_rc == "0":
         assert result_call in systemctl_log, systemctl_log
     else:
         assert result_call not in systemctl_log, systemctl_log
-    assert ran_at_call not in systemctl_log, systemctl_log
+    if timer_rc == "0" and service_result == "success":
+        assert started_at_call in systemctl_log, systemctl_log
+    else:
+        assert started_at_call not in systemctl_log, systemctl_log
+    assert exited_at_call not in systemctl_log, systemctl_log
 
 
 # --- #140: 容器日志正文只进主机取证文件,不进公开 Actions 日志 ----------------

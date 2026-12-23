@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -741,24 +742,68 @@ def test_busy_intent_does_not_block_other_service_and_alerts(tmp_path):
     assert not any(row["event"] in ("attempt", "deferred") and row.get("run_number") == 131 for row in _event_rows(env))
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason='permission test requires non-root')
-@pytest.mark.parametrize("mode, expected", [(0o000, "failed"), (0o444, "deployed")])
-def test_busy_lock_permissions_are_not_misclassified(tmp_path, mode, expected):
+def test_read_only_busy_lock_skips_then_replays_with_real_flock(tmp_path):
+    """0444 锁文件在任意 UID 下都可持共享锁；忙时跳过，释放后真实重放成功。"""
+    import fcntl
+
     env = _base_env(tmp_path)
     write_intent(env)
     lock = Path(env["BUSY_LOCK_FILE"])
     lock.touch()
-    lock.chmod(mode)
-    logs = _install_fake_script(env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1')
+    lock.chmod(0o444)
+    logs = _install_fake_script(
+        env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1'
+    )
     try:
-        result = _run_converge(env)
+        with lock.open("r") as held:
+            fcntl.flock(held, fcntl.LOCK_SH)
+            busy = _run_converge(env)
+            assert busy.returncode == 0, busy.stderr
+            assert _load_intent(env)["status"] == "pending"
+            assert _run_count(logs) == 0
+        replayed = _run_converge(env)
     finally:
         lock.chmod(0o600)
+    assert replayed.returncode == 0, replayed.stderr
+    assert _run_count(logs) == 1
+    assert _load_intent(env)["status"] == "deployed"
+
+
+def test_busy_lock_probe_error_runs_replay_and_marks_failed(tmp_path):
+    """探锁非冲突错误不被当成 busy；重放实际执行并以 failed + P1 暴露失败。"""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    Path(env["BUSY_LOCK_FILE"]).touch()
+    real_flock = shutil.which("flock")
+    assert real_flock is not None
+    mock_bin = tmp_path / "flock-bin"
+    mock_bin.mkdir()
+    flock_log = tmp_path / "flock.log"
+    _write_exec(
+        mock_bin / "flock",
+        "#!/bin/bash\n"
+        f"printf '%s\\n' \"$*\" >> '{flock_log}'\n"
+        "case \" $* \" in *\" -E 11 \"*) exit 66 ;; esac\n"
+        f"exec '{real_flock}' \"$@\"\n",
+    )
+    env["PATH"] = f"{mock_bin}:{env['PATH']}"
+    logs = _install_fake_script(env, rc=66)
+
+    result = _run_converge(env)
+
     assert result.returncode == 0, result.stderr
     assert _run_count(logs) == 1
-    assert _load_intent(env)["status"] == expected
-    if mode == 0:
-        assert "P1" in _curl_argv(env)
+    intent = _load_intent(env)
+    assert intent["status"] == "failed"
+    assert intent["attempts"] == 1
+    failed = [row for row in _event_rows(env) if row["event"] == "failed"]
+    assert len(failed) == 1 and failed[0]["rc"] == 66
+    assert "P1" in _curl_argv(env)
+    calls = flock_log.read_text().splitlines()
+    assert any("-n -x -E 11" in call for call in calls), calls
+    assert "-n 8" in calls, calls
+    assert any(call.endswith("-x 7") for call in calls), calls
+    _assert_no_webhook_leak(result, env)
 
 
 def test_systemd_unit_templates_oneshot_and_timer_interval():
