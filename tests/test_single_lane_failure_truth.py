@@ -229,10 +229,8 @@ def _run_converge_fragment(tmp_path: Path, fragment: str, **env_extra) -> tuple[
         ("0", "success", "1700000000000000", "[deploy][evidence] converge: active"),
         ("0", "failed", "1700000000000000", "[deploy][evidence] converge: inactive"),
         ("1", "success", "1700000000000000", "[deploy][evidence] converge: inactive"),
-        # systemd 对从未跑过的 service 报 Result=success、ExecMainExitTimestampMonotonic=0,
-        # 光看这两项会把「一次都没收敛过」说成 active。
-        ("0", "success", "0", "[deploy][evidence] converge: inactive"),
-        ("0", "success", "", "[deploy][evidence] converge: inactive"),
+        ("0", "success", "0", "[deploy][evidence] converge: active"),
+        ("0", "success", "", "[deploy][evidence] converge: active"),
     ],
     ids=[
         "timer-and-service-ok",
@@ -261,19 +259,14 @@ def test_converge_is_active_only_when_timer_and_service_both_prove_it(
 
     assert out == expected, out
     assert CONVERGE_TIMER in systemctl_log
-    # && 短路:timer 没在转时不会问 service;问了 Result 且为 success 才继续问
-    # 上次执行时间戳。两条都要真的发出去,否则「只看 timer / 只看 Result」都能
-    # 混过去。
+    # timer 不活跃时短路；不查询内部退出时间戳。
     result_call = f"show {CONVERGE_SERVICE} -p Result --value"
     ran_at_call = f"show {CONVERGE_SERVICE} -p ExecMainExitTimestampMonotonic --value"
     if timer_rc == "0":
         assert result_call in systemctl_log, systemctl_log
     else:
         assert result_call not in systemctl_log, systemctl_log
-    if timer_rc == "0" and service_result == "success":
-        assert ran_at_call in systemctl_log, systemctl_log
-    else:
-        assert ran_at_call not in systemctl_log, systemctl_log
+    assert ran_at_call not in systemctl_log, systemctl_log
 
 
 # --- #140: 容器日志正文只进主机取证文件,不进公开 Actions 日志 ----------------

@@ -670,10 +670,45 @@ def test_notify_send_failed_logs_http_without_changing_status(tmp_path):
     _assert_no_webhook_leak(res, env)
 
 
+def test_busy_lock_skips_then_replays_with_capped_timeout(tmp_path):
+    import fcntl
+
+    env = _base_env(tmp_path)
+    env["BUSY_LOCK_TIMEOUT"] = "600"
+    write_intent(env)
+    logs = _install_fake_script(env, rc=0)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    with lock.open("r") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        start = time.monotonic()
+        res = _run_converge(env)
+        assert time.monotonic() - start < 5
+        assert res.returncode == 0, res.stderr
+        assert _load_intent(env)["status"] == "pending"
+        assert _run_count(logs) == 0
+        assert "attempt" not in _event_kinds(env)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stderr
+    assert _load_intent(env)["status"] == "deployed"
+    assert "BUSY_LOCK_TIMEOUT=30\n" in logs["env_log"].read_text()
+
+
+@pytest.mark.parametrize("value", ["5", "abc"])
+def test_replay_preserves_small_and_invalid_busy_timeout(tmp_path, value):
+    env = _base_env(tmp_path)
+    env["BUSY_LOCK_TIMEOUT"] = value
+    write_intent(env)
+    logs = _install_fake_script(env, rc=0)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stderr
+    assert f"BUSY_LOCK_TIMEOUT={value}\n" in logs["env_log"].read_text()
+
+
 def test_systemd_unit_templates_oneshot_and_timer_interval():
     service = (SYSTEMD_DIR / "d3-converge.service").read_text()
     timer = (SYSTEMD_DIR / "d3-converge.timer").read_text()
     assert "Type=oneshot" in service
     assert "User=" in service
     assert "OnBootSec=2min" in timer
-    assert "OnUnitActiveSec=2min" in timer
+    assert "OnUnitInactiveSec=2min" in timer
