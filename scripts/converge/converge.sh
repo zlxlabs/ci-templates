@@ -458,8 +458,8 @@ process_intent() {
   release_intents_lock
   if [ -n "$busy_lock" ] && [ -e "$busy_lock" ]; then
     probe_rc=0
-    flock -n -x "$busy_lock" true || probe_rc=$?
-    if [ "$probe_rc" -eq 1 ]; then
+    flock -n -x -E 11 "$busy_lock" true || probe_rc=$?
+    if [ "$probe_rc" -eq 11 ]; then
       maybe_stale_alert "$file" "$json" "$webhook"
       return 0
     fi

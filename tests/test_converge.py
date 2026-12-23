@@ -705,6 +705,62 @@ def test_replay_preserves_small_and_invalid_busy_timeout(tmp_path, value):
     assert f"BUSY_LOCK_TIMEOUT={value}\n" in logs["env_log"].read_text()
 
 
+def test_busy_intent_does_not_block_other_service_and_alerts(tmp_path):
+    import fcntl
+
+    env = _base_env(tmp_path)
+    now = 1_700_000_000
+    env["CONVERGE_NOW"] = str(now)
+    write_intent(env)
+    marker_a = tmp_path / "ran-a"
+    _install_fake_script(env, rc=0, extra=f"touch '{marker_a}'")
+    _replace_json_string(_intent_path(env), "created_at", _iso(now - 25 * 3600))
+    other = dict(env)
+    other["DEPLOY_DIR"] = str(tmp_path / "second-app")
+    Path(other["DEPLOY_DIR"]).mkdir()
+    other["D3_RUN_NUMBER"] = "132"
+    other["BUSY_LOCK_FILE"] = str(tmp_path / "other.lock")
+    write_intent(other)
+    marker_b = tmp_path / "ran-b"
+    _install_fake_script(other, rc=0, extra=f"touch '{marker_b}'")
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    with lock.open("r") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        started = time.monotonic()
+        result = _run_converge(env)
+        assert time.monotonic() - started < 5
+    assert result.returncode == 0, result.stderr
+    assert _load_intent(env)["status"] == "pending"
+    assert _load_intent(env)["last_alert_at"] is not None
+    assert not marker_a.exists()
+    assert marker_b.exists()
+    assert _load_intent(other)["status"] == "deployed"
+    assert "P2" in _curl_argv(env)
+    assert "alert-throttled" in _event_kinds(env)
+    assert not any(row["event"] in ("attempt", "deferred") and row.get("run_number") == 131 for row in _event_rows(env))
+
+
+@pytest.mark.parametrize("mode, expected", [(0o000, "failed"), (0o444, "deployed")])
+def test_busy_lock_permissions_are_not_misclassified(tmp_path, mode, expected):
+    assert os.geteuid() != 0, "permission test requires non-root"
+    env = _base_env(tmp_path)
+    write_intent(env)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    lock.chmod(mode)
+    logs = _install_fake_script(env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1')
+    try:
+        result = _run_converge(env)
+    finally:
+        lock.chmod(0o600)
+    assert result.returncode == 0, result.stderr
+    assert _run_count(logs) == 1
+    assert _load_intent(env)["status"] == expected
+    if mode == 0:
+        assert "P1" in _curl_argv(env)
+
+
 def test_systemd_unit_templates_oneshot_and_timer_interval():
     service = (SYSTEMD_DIR / "d3-converge.service").read_text()
     timer = (SYSTEMD_DIR / "d3-converge.timer").read_text()
