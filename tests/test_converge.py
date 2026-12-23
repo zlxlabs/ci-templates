@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import pytest
 
 from test_deferred_intent import DEPLOY_ENV_KEYS, sanitize_deploy_dir
 from test_pull_and_deploy import REPO_ROOT, _write_exec
+from test_set_fleet_secrets import _drop_dac_caps
 
 CONVERGE_SH = REPO_ROOT / "scripts" / "converge" / "converge.sh"
 DEFERRED_INTENT_SH = REPO_ROOT / "scripts" / "deferred_intent.sh"
@@ -670,10 +673,186 @@ def test_notify_send_failed_logs_http_without_changing_status(tmp_path):
     _assert_no_webhook_leak(res, env)
 
 
+def test_busy_lock_skips_then_replays_with_capped_timeout(tmp_path):
+    import fcntl
+
+    env = _base_env(tmp_path)
+    env["BUSY_LOCK_TIMEOUT"] = "600"
+    write_intent(env)
+    logs = _install_fake_script(env, rc=0)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    with lock.open("r") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        start = time.monotonic()
+        res = _run_converge(env)
+        assert time.monotonic() - start < 5
+        assert res.returncode == 0, res.stderr
+        assert _load_intent(env)["status"] == "pending"
+        assert _run_count(logs) == 0
+        assert "attempt" not in _event_kinds(env)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stderr
+    assert _load_intent(env)["status"] == "deployed"
+    assert "BUSY_LOCK_TIMEOUT=30\n" in logs["env_log"].read_text()
+
+
+@pytest.mark.parametrize("value", ["5", "abc"])
+def test_replay_preserves_small_and_invalid_busy_timeout(tmp_path, value):
+    env = _base_env(tmp_path)
+    env["BUSY_LOCK_TIMEOUT"] = value
+    write_intent(env)
+    logs = _install_fake_script(env, rc=0)
+    res = _run_converge(env)
+    assert res.returncode == 0, res.stderr
+    assert f"BUSY_LOCK_TIMEOUT={value}\n" in logs["env_log"].read_text()
+
+
+def test_busy_intent_does_not_block_other_service_and_alerts(tmp_path):
+    import fcntl
+
+    env = _base_env(tmp_path)
+    now = 1_700_000_000
+    env["CONVERGE_NOW"] = str(now)
+    write_intent(env)
+    marker_a = tmp_path / "ran-a"
+    _install_fake_script(env, rc=0, extra=f"touch '{marker_a}'")
+    _replace_json_string(_intent_path(env), "created_at", _iso(now - 25 * 3600))
+    other = dict(env)
+    other["DEPLOY_DIR"] = str(tmp_path / "second-app")
+    Path(other["DEPLOY_DIR"]).mkdir()
+    other["D3_RUN_NUMBER"] = "132"
+    other["BUSY_LOCK_FILE"] = str(tmp_path / "other.lock")
+    write_intent(other)
+    marker_b = tmp_path / "ran-b"
+    _install_fake_script(other, rc=0, extra=f"touch '{marker_b}'")
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    with lock.open("r") as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        started = time.monotonic()
+        result = _run_converge(env)
+        assert time.monotonic() - started < 5
+    assert result.returncode == 0, result.stderr
+    assert _load_intent(env)["status"] == "pending"
+    assert _load_intent(env)["last_alert_at"] is not None
+    assert not marker_a.exists()
+    assert marker_b.exists()
+    assert _load_intent(other)["status"] == "deployed"
+    assert "P2" in _curl_argv(env)
+    assert "alert-throttled" in _event_kinds(env)
+    assert not any(row["event"] in ("attempt", "deferred") and row.get("run_number") == 131 for row in _event_rows(env))
+
+
+def test_read_only_busy_lock_skips_then_replays_with_real_flock(tmp_path):
+    """0444 锁文件在任意 UID 下都可持共享锁；忙时跳过，释放后真实重放成功。"""
+    import fcntl
+
+    env = _base_env(tmp_path)
+    write_intent(env)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    lock.chmod(0o444)
+    logs = _install_fake_script(
+        env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1'
+    )
+    try:
+        with lock.open("r") as held:
+            fcntl.flock(held, fcntl.LOCK_SH)
+            busy = _run_converge(env)
+            assert busy.returncode == 0, busy.stderr
+            assert _load_intent(env)["status"] == "pending"
+            assert _run_count(logs) == 0
+        replayed = _run_converge(env)
+    finally:
+        lock.chmod(0o600)
+    assert replayed.returncode == 0, replayed.stderr
+    assert _run_count(logs) == 1
+    assert _load_intent(env)["status"] == "deployed"
+
+
+def test_busy_lock_probe_error_runs_replay_and_marks_failed(tmp_path):
+    """探锁非冲突错误不被当成 busy；重放实际执行并以 failed + P1 暴露失败。"""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    Path(env["BUSY_LOCK_FILE"]).touch()
+    real_flock = shutil.which("flock")
+    assert real_flock is not None
+    mock_bin = tmp_path / "flock-bin"
+    mock_bin.mkdir()
+    flock_log = tmp_path / "flock.log"
+    _write_exec(
+        mock_bin / "flock",
+        "#!/bin/bash\n"
+        f"printf '%s\\n' \"$*\" >> '{flock_log}'\n"
+        "case \" $* \" in *\" -E 11 \"*) exit 66 ;; esac\n"
+        f"exec '{real_flock}' \"$@\"\n",
+    )
+    env["PATH"] = f"{mock_bin}:{env['PATH']}"
+    logs = _install_fake_script(env, rc=66)
+
+    result = _run_converge(env)
+
+    assert result.returncode == 0, result.stderr
+    assert _run_count(logs) == 1
+    intent = _load_intent(env)
+    assert intent["status"] == "failed"
+    assert intent["attempts"] == 1
+    failed = [row for row in _event_rows(env) if row["event"] == "failed"]
+    assert len(failed) == 1 and failed[0]["rc"] == 66
+    assert "P1" in _curl_argv(env)
+    calls = flock_log.read_text().splitlines()
+    assert any("-n -x -E 11" in call for call in calls), calls
+    assert "-n 8" in calls, calls
+    assert any(call.endswith("-x 7") for call in calls), calls
+    _assert_no_webhook_leak(result, env)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="capability drop helper is Linux-only",
+)
+def test_unreadable_busy_lock_passes_through_with_real_flock(tmp_path):
+    """0000 不可读锁文件在真实 flock 下不误判为忙锁跳过，root/非 root 均穿透暴露 failed + P1。"""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    lock.chmod(0o000)
+    logs = _install_fake_script(
+        env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1'
+    )
+    script_copy = tmp_path / "converge.sh"
+    shutil.copyfile(CONVERGE_SH, script_copy)
+    script_copy.chmod(0o755)
+    try:
+        if os.geteuid() == 0:
+            subprocess.run(
+                ["bash", "-c", 'test ! -r "$1"', "_", str(lock)],
+                preexec_fn=_drop_dac_caps,
+                check=True,
+            )
+        result = subprocess.run(
+            ["bash", str(script_copy)],
+            env=env,
+            preexec_fn=_drop_dac_caps,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    finally:
+        lock.chmod(0o600)
+    assert result.returncode == 0, result.stderr
+    assert _run_count(logs) == 1
+    assert _load_intent(env)["status"] == "failed"
+    assert "P1" in _curl_argv(env)
+    _assert_no_webhook_leak(result, env)
+
+
 def test_systemd_unit_templates_oneshot_and_timer_interval():
     service = (SYSTEMD_DIR / "d3-converge.service").read_text()
     timer = (SYSTEMD_DIR / "d3-converge.timer").read_text()
     assert "Type=oneshot" in service
     assert "User=" in service
     assert "OnBootSec=2min" in timer
-    assert "OnUnitActiveSec=2min" in timer
+    assert "OnUnitInactiveSec=2min" in timer

@@ -326,6 +326,9 @@ run_deploy_script_capture() {
   env_cmd=(env -i "PATH=${PATH}" "HOME=${HOME}")
   for key in "${DEPLOY_ENV_KEYS[@]}"; do
     val="$(json_get "$json" "$key")"
+    if [ "$key" = BUSY_LOCK_TIMEOUT ] && [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+      if [ "${#val}" -gt 2 ] || [ "$((10#$val))" -gt 30 ]; then val=30; fi
+    fi
     env_cmd+=("${key}=${val}")
   done
   script_ref="$(json_get "$json" script_ref)"
@@ -450,6 +453,27 @@ process_intent() {
 
   snapshot_run="$run_number"
   snapshot_attempt="$run_attempt"
+  local busy_lock probe_rc
+  busy_lock="$(json_get "$json" BUSY_LOCK_FILE)"
+  release_intents_lock
+  if [ -n "$busy_lock" ] && [ -e "$busy_lock" ]; then
+    probe_rc=0
+    flock -n -x -E 11 "$busy_lock" true || probe_rc=$?
+    if [ "$probe_rc" -eq 11 ]; then
+      maybe_stale_alert "$file" "$json" "$webhook"
+      return 0
+    fi
+  fi
+  if ! acquire_intents_lock; then return 0; fi
+  json="$(read_intent "$file")"
+  if [ "$(json_get "$json" run_number)" != "$snapshot_run" ] || \
+     [ "$(json_get "$json" run_attempt)" != "$snapshot_attempt" ] || \
+     [ "$(json_get "$json" status)" != pending ]; then
+    release_intents_lock
+    return 0
+  fi
+  attempts="$(json_get "$json" attempts)"
+  now="$(now_iso)"
   attempts="${attempts:-0}"
   attempts=$((attempts + 1))
   bump_running "$file" "$attempts" "$now"

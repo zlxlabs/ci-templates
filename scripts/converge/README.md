@@ -26,6 +26,7 @@ install -o "$ssh_user" -g "$ssh_user" -m 755 \
   scripts/converge/converge.sh "${home}/.d3-converge/bin/converge.sh"
 systemctl daemon-reload
 systemctl enable --now d3-converge.timer
+systemctl start d3-converge.service
 ```
 
 确认 timer 已挂上：
@@ -45,7 +46,7 @@ C3 的部署 run 会 scp：
 - 本次实际执行的部署脚本 → `~/.d3-converge/scripts/<script_ref>`
 - 与脚本配对的 `deferred_intent.sh` → 同目录的 `deferred_intent.<stem>.r<run_number>a<run_attempt>.sh`；收敛器先核实伴侣存在，重放脚本在忙锁与主机锁内再次核对 latest admission
 
-覆盖后下一轮 timer（`OnUnitActiveSec=2min`）即用新字节，不必 `daemon-reload`，也不必 root。
+覆盖后下一轮 timer（`OnUnitInactiveSec=2min`）即用新字节，不必 `daemon-reload`，也不必 root。
 
 ## 回读
 
