@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import pytest
 
 from test_deferred_intent import DEPLOY_ENV_KEYS, sanitize_deploy_dir
 from test_pull_and_deploy import REPO_ROOT, _write_exec
+from test_set_fleet_secrets import _drop_dac_caps
 
 CONVERGE_SH = REPO_ROOT / "scripts" / "converge" / "converge.sh"
 DEFERRED_INTENT_SH = REPO_ROOT / "scripts" / "deferred_intent.sh"
@@ -803,6 +805,47 @@ def test_busy_lock_probe_error_runs_replay_and_marks_failed(tmp_path):
     assert any("-n -x -E 11" in call for call in calls), calls
     assert "-n 8" in calls, calls
     assert any(call.endswith("-x 7") for call in calls), calls
+    _assert_no_webhook_leak(result, env)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="capability drop helper is Linux-only",
+)
+def test_unreadable_busy_lock_passes_through_with_real_flock(tmp_path):
+    """0000 不可读锁文件在真实 flock 下不误判为忙锁跳过，root/非 root 均穿透暴露 failed + P1。"""
+    env = _base_env(tmp_path)
+    write_intent(env)
+    lock = Path(env["BUSY_LOCK_FILE"])
+    lock.touch()
+    lock.chmod(0o000)
+    logs = _install_fake_script(
+        env, rc=0, extra='flock -n -x "$BUSY_LOCK_FILE" true || exit 1'
+    )
+    script_copy = tmp_path / "converge.sh"
+    shutil.copyfile(CONVERGE_SH, script_copy)
+    script_copy.chmod(0o755)
+    try:
+        if os.geteuid() == 0:
+            subprocess.run(
+                ["bash", "-c", 'test ! -r "$1"', "_", str(lock)],
+                preexec_fn=_drop_dac_caps,
+                check=True,
+            )
+        result = subprocess.run(
+            ["bash", str(script_copy)],
+            env=env,
+            preexec_fn=_drop_dac_caps,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    finally:
+        lock.chmod(0o600)
+    assert result.returncode == 0, result.stderr
+    assert _run_count(logs) == 1
+    assert _load_intent(env)["status"] == "failed"
+    assert "P1" in _curl_argv(env)
     _assert_no_webhook_leak(result, env)
 
 
