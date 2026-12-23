@@ -741,9 +741,9 @@ def test_busy_intent_does_not_block_other_service_and_alerts(tmp_path):
     assert not any(row["event"] in ("attempt", "deferred") and row.get("run_number") == 131 for row in _event_rows(env))
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason='permission test requires non-root')
 @pytest.mark.parametrize("mode, expected", [(0o000, "failed"), (0o444, "deployed")])
 def test_busy_lock_permissions_are_not_misclassified(tmp_path, mode, expected):
-    assert os.geteuid() != 0, "permission test requires non-root"
     env = _base_env(tmp_path)
     write_intent(env)
     lock = Path(env["BUSY_LOCK_FILE"])

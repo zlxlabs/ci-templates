@@ -167,13 +167,7 @@ def _write_systemctl_fake(mock_dir: Path) -> None:
 printf '%s\\n' "$*" >> "{log}"
 case "$1" in
   is-active) exit "${{TIMER_RC:-0}}" ;;
-  show)
-    case "$*" in
-      *ExecMainExitTimestampMonotonic*) printf '%s\\n' "${{EXEC_MAIN_EXIT_US-1700000000000000}}" ;;
-      *) printf '%s\\n' "${{SERVICE_RESULT:-success}}" ;;
-    esac
-    exit 0
-    ;;
+  show) printf '%s\\n' "${{SERVICE_RESULT:-success}}"; exit 0 ;;
 esac
 exit 1
 """
@@ -224,29 +218,27 @@ def _run_converge_fragment(tmp_path: Path, fragment: str, **env_extra) -> tuple[
 
 
 @pytest.mark.parametrize(
-    ("timer_rc", "service_result", "exec_main_exit_us", "expected"),
+    ("timer_rc", "service_result", "expected"),
     [
-        ("0", "success", "1700000000000000", "[deploy][evidence] converge: active"),
-        ("0", "failed", "1700000000000000", "[deploy][evidence] converge: inactive"),
-        ("1", "success", "1700000000000000", "[deploy][evidence] converge: inactive"),
-        ("0", "success", "0", "[deploy][evidence] converge: active"),
-        ("0", "success", "", "[deploy][evidence] converge: active"),
+        ("0", "success", "[deploy][evidence] converge: active"),
+        ("0", "failed", "[deploy][evidence] converge: inactive"),
+        ("1", "success", "[deploy][evidence] converge: inactive"),
     ],
     ids=[
         "timer-and-service-ok",
         "timer-ok-service-failed",
         "timer-inactive",
-        "service-never-ran",
-        "service-run-timestamp-empty",
     ],
 )
 def test_converge_is_active_only_when_timer_and_service_both_prove_it(
-    tmp_path, timer_rc, service_result, exec_main_exit_us, expected
+    tmp_path, timer_rc, service_result, expected
 ):
     """timer 只是"会不会被拉起";service 的 Result 才是"上一轮收敛成没成"。
 
     只看 timer 会漏掉"timer 在转,但每轮收敛都失败"的现场,把延期部署报成
     "会自动收敛,不用管",这正是 #146。
+    #173 撤回时间戳检查：systemd 对运行中的 Type=oneshot 清零该时间戳，
+    首次验证前移至 scripts/converge/README.md 的安装命令。
     """
     fragment = _converge_fragment(tmp_path)
     out, systemctl_log = _run_converge_fragment(
@@ -254,7 +246,6 @@ def test_converge_is_active_only_when_timer_and_service_both_prove_it(
         fragment,
         TIMER_RC=timer_rc,
         SERVICE_RESULT=service_result,
-        EXEC_MAIN_EXIT_US=exec_main_exit_us,
     )
 
     assert out == expected, out
