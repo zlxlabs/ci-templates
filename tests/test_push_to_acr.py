@@ -112,6 +112,35 @@ def test_pypi_cache_args_and_identity(tmp_path, fallback):
         assert "--secret" not in builds[1]
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_business_pypi_args_override_cache(tmp_path, fallback):
+    args = tmp_path / "args"
+    args.write_text("PIP_INDEX_URL=https://business.example/simple\nPIP_TRUSTED_HOST=business.example\n")
+    docker = _write_fake_docker(tmp_path, 'if [ "$1" = buildx ] && [ "$2" = build ] && [ "' + str(int(fallback)) + '" = 1 ]; then exit 1; fi\nexit 0\n')
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", BUILD_ARGS_FILE=str(args),
+               PIP_INDEX_URL="https://cache.example/simple", PIP_TRUSTED_HOST="cache.example")
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    builds = [c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"] or c[0] == "build"]
+    assert len(builds) == 1 + int(fallback)
+    for build in builds:
+        for name in ("PIP_INDEX_URL", "PIP_TRUSTED_HOST"):
+            values = [build[i + 1] for i, arg in enumerate(build[:-1]) if arg == "--build-arg" and build[i + 1].startswith(name + "=")]
+            assert len(values) == 2
+            assert "cache.example" in values[0]
+            assert "business.example" in values[1]
+
+
+@pytest.mark.parametrize("character", [",", '\"', "\n"])
+def test_pypi_secret_unsafe_path_is_skipped(tmp_path, character):
+    config = tmp_path / f"uv{character}config.toml"
+    config.write_text("index config")
+    docker = _write_fake_docker(tmp_path, "exit 0\n")
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", UV_CONFIG_FILE=str(config))
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    build = next(c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"])
+    assert "--secret" not in build
+
+
 @pytest.mark.parametrize("config", ["", "missing"])
 def test_pypi_cache_absent(tmp_path, config):
     docker = _write_fake_docker(tmp_path, "exit 0\n")

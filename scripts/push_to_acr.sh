@@ -229,7 +229,7 @@ for name in PIP_INDEX_URL PIP_TRUSTED_HOST; do
   fi
 done
 cache_secret=()
-if [[ -n "${UV_CONFIG_FILE:-}" && -f "$UV_CONFIG_FILE" && -r "$UV_CONFIG_FILE" ]]; then
+if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != *[,$'\n'\"]* && -f "$UV_CONFIG_FILE" && -r "$UV_CONFIG_FILE" ]]; then
   cache_secret+=(--secret "id=uv_config,src=${UV_CONFIG_FILE}")
 fi
 
@@ -237,7 +237,7 @@ build_classic_docker_image() {
   "$DOCKER_BIN" build \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" "${cache_build_args[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${cache_build_args[@]}" "${extra_build_options[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     "${BUILD_CONTEXT}"
@@ -259,7 +259,7 @@ build_registry_cached_image() {
     --builder "$BUILDER_NAME" \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" "${cache_build_args[@]}" "${cache_secret[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${cache_build_args[@]}" "${extra_build_options[@]}" "${cache_secret[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     --cache-from "type=registry,ref=${CACHE_REF}" \
