@@ -222,11 +222,22 @@ if [[ -n "${BUILD_ARGS_FILE:-}" ]]; then
   extra_build_options+=(--label "io.zlxlabs.build_args_sha256=${BUILD_ARGS_SHA256}")
 fi
 
+cache_build_args=()
+for name in PIP_INDEX_URL PIP_TRUSTED_HOST; do
+  if [[ -n "${!name:-}" ]]; then
+    cache_build_args+=(--build-arg "${name}=${!name}")
+  fi
+done
+cache_secret=()
+if [[ -n "${UV_CONFIG_FILE:-}" && -f "$UV_CONFIG_FILE" && -r "$UV_CONFIG_FILE" ]]; then
+  cache_secret+=(--secret "id=uv_config,src=${UV_CONFIG_FILE}")
+fi
+
 build_classic_docker_image() {
   "$DOCKER_BIN" build \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" "${cache_build_args[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     "${BUILD_CONTEXT}"
@@ -248,7 +259,7 @@ build_registry_cached_image() {
     --builder "$BUILDER_NAME" \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${extra_build_options[@]}" "${cache_build_args[@]}" "${cache_secret[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     --cache-from "type=registry,ref=${CACHE_REF}" \
