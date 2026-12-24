@@ -27,6 +27,8 @@ def _env(tmp_path: Path, docker_bin: Path, **overrides: str) -> dict[str, str]:
         "DOCKERFILE": "Dockerfile",
         "PUSH_RETRY_DELAY_SECONDS": "0",
     }
+    for name in ("UV_CONFIG_FILE", "PIP_INDEX_URL", "PIP_TRUSTED_HOST"):
+        env.pop(name, None)
     env.update(overrides)
     return env
 
@@ -86,6 +88,67 @@ def _recorded_argv(tmp_path: Path) -> list[list[str]]:
         if call[0] not in metadata and call[:2] != ["buildx", "version"]
         and call[:2] != ["manifest", "inspect"]
     ]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_pypi_cache_args_and_identity(tmp_path, fallback):
+    config = tmp_path / "uv config.toml"
+    config.write_text("index config")
+    args = tmp_path / "args"
+    args.write_text("APP=value\n")
+    docker = _write_fake_docker(tmp_path, 'if [ "$1" = buildx ] && [ "$2" = build ] && [ "' + str(int(fallback)) + '" = 1 ]; then exit 1; fi\nexit 0\n')
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", BUILD_ARGS_FILE=str(args),
+               UV_CONFIG_FILE=str(config), PIP_INDEX_URL="https://cache.example/simple", PIP_TRUSTED_HOST="cache.example")
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    calls = _recorded_argv(tmp_path)
+    buildx = next(c for c in calls if c[:2] == ["buildx", "build"])
+    assert buildx[buildx.index("--secret") + 1] == f"id=uv_config,src={config}"
+    builds = [buildx] + ([next(c for c in calls if c[0] == "build")] if fallback else [])
+    for build in builds:
+        assert "PIP_INDEX_URL=https://cache.example/simple" in build
+        assert "PIP_TRUSTED_HOST=cache.example" in build
+        assert f"io.zlxlabs.build_args_sha256={hashlib.sha256(args.read_bytes()).hexdigest()}" in build
+    if fallback:
+        assert "--secret" not in builds[1]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_business_pypi_args_override_cache(tmp_path, fallback):
+    args = tmp_path / "args"
+    args.write_text("PIP_INDEX_URL=https://business.example/simple\nPIP_TRUSTED_HOST=business.example\n")
+    docker = _write_fake_docker(tmp_path, 'if [ "$1" = buildx ] && [ "$2" = build ] && [ "' + str(int(fallback)) + '" = 1 ]; then exit 1; fi\nexit 0\n')
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", BUILD_ARGS_FILE=str(args),
+               PIP_INDEX_URL="https://cache.example/simple", PIP_TRUSTED_HOST="cache.example")
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    builds = [c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"] or c[0] == "build"]
+    assert len(builds) == 1 + int(fallback)
+    for build in builds:
+        for name in ("PIP_INDEX_URL", "PIP_TRUSTED_HOST"):
+            values = [build[i + 1] for i, arg in enumerate(build[:-1]) if arg == "--build-arg" and build[i + 1].startswith(name + "=")]
+            assert len(values) == 2
+            assert "cache.example" in values[0]
+            assert "business.example" in values[1]
+
+
+@pytest.mark.parametrize("character", [",", '\"', "\n"])
+def test_pypi_secret_unsafe_path_is_skipped(tmp_path, character):
+    config = tmp_path / f"uv{character}config.toml"
+    config.write_text("index config")
+    docker = _write_fake_docker(tmp_path, "exit 0\n")
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", UV_CONFIG_FILE=str(config))
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    build = next(c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"])
+    assert "--secret" not in build
+
+
+@pytest.mark.parametrize("config", ["", "missing"])
+def test_pypi_cache_absent(tmp_path, config):
+    docker = _write_fake_docker(tmp_path, "exit 0\n")
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", UV_CONFIG_FILE=str(tmp_path / config) if config else "")
+    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    build = next(c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"])
+    assert "--secret" not in build
+    assert not any(arg.startswith(("PIP_INDEX_URL=", "PIP_TRUSTED_HOST=")) for arg in build)
 
 
 @pytest.mark.parametrize("args_file", [None, ""])
