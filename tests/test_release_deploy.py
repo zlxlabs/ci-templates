@@ -1037,7 +1037,7 @@ def test_busy_lock_timeout_defers_without_compose_or_last_good(tmp_path):
         started = time.monotonic()
         result = run(env, timeout=10)
         elapsed = time.monotonic() - started
-    assert 0.8 <= elapsed < 5.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
+    assert 0.8 <= elapsed < 2.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
     assert result.returncode == 3
     assert "deferred" in (result.stdout + result.stderr).lower()
     assert "reconcile starting" not in (result.stdout + result.stderr)
@@ -1113,7 +1113,7 @@ def test_busy_gate_host_contention_releases_admission_fd(tmp_path):
         result = run(env, timeout=10)
         elapsed = time.monotonic() - started
         probe = subprocess.run(["flock", "-n", str(busy), "-c", "true"])
-    assert 0.8 <= elapsed < 5.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
+    assert 0.8 <= elapsed < 2.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
     assert result.returncode == 3
     assert probe.returncode == 0, "busy admission lock leaked while host was contended"
 
@@ -1166,7 +1166,7 @@ def test_busy_shared_service_lock_defers_before_compose(tmp_path):
         started = time.monotonic()
         result = run(env, timeout=10)
         elapsed = time.monotonic() - started
-    assert 0.8 <= elapsed < 5.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
+    assert 0.8 <= elapsed < 2.0, f"expected BUSY_LOCK_TIMEOUT=1 wait budget, got {elapsed:.2f}s"
     assert result.returncode == 3
     assert log.read_text().count("pull ") == 2
     assert "compose" not in log.read_text()
