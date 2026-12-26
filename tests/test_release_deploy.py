@@ -1,11 +1,13 @@
 """TDD tests for atomic multi-image release deployment on the SSH host."""
 
+import fcntl
 import os
 import pytest
 import signal
 import stat
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -695,6 +697,8 @@ def test_cleanup_runs_even_when_earliest_deploy_dir_validation_fails(tmp_path):
 
 
 def test_probe_failure_rolls_back_entire_group_and_preserves_good(tmp_path):
+    # Also serves as the image-set-unchanged positive control for the
+    # image-set rollback guard (same RELEASE_MANIFEST reused across releases).
     env, log = base(tmp_path)
     assert run(env).returncode == 0
     env["D3_RELEASE_TAG"] = "def567890123"
@@ -703,10 +707,13 @@ def test_probe_failure_rolls_back_entire_group_and_preserves_good(tmp_path):
     log.write_text("")
     result = run(env)
     assert result.returncode != 0
+    out = result.stdout + result.stderr
+    assert "image set changed" not in out
     lines = log.read_text()
     assert "compose" in lines
     assert "abc123456789" in lines
     assert "def567890123" in lines
+    assert sum(line.endswith(" up -d") for line in lines.splitlines()) == 2
     assert (Path(env["STATE_DIR"]) / "last_good_sha").read_text().strip() == "abc123456789"
 
 
@@ -1012,14 +1019,22 @@ def _lock_holder(path: Path, mode: str = "-x", seconds: str = "1"):
     )
 
 
+@contextmanager
+def _hold_flock(path: Path, flags: int = fcntl.LOCK_EX):
+    with open(path, "a+") as lock_fd:
+        fcntl.flock(lock_fd.fileno(), flags)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+
+
 def test_busy_lock_timeout_defers_without_compose_or_last_good(tmp_path):
     env, log = base(tmp_path)
     busy = tmp_path / "busy.lock"
-    holder = _lock_holder(busy, seconds="2")
-    time.sleep(0.05)
     env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="1")
-    result = run(env)
-    holder.wait(timeout=3)
+    with _hold_flock(busy):
+        result = run(env)
     assert result.returncode == 3
     assert "deferred" in (result.stdout + result.stderr).lower()
     assert "reconcile starting" not in (result.stdout + result.stderr)
@@ -1089,13 +1104,11 @@ def test_busy_lock_timeout_rejects_leading_zero(tmp_path):
 def test_busy_gate_host_contention_releases_admission_fd(tmp_path):
     env, _ = base(tmp_path)
     busy = tmp_path / "busy.lock"
-    host_holder = _lock_holder(Path(env["HOST_LOCK"]), seconds="2")
-    time.sleep(0.05)
     env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="1")
-    result = run(env)
-    host_holder.wait(timeout=3)
+    with _hold_flock(Path(env["HOST_LOCK"])):
+        result = run(env)
+        probe = subprocess.run(["flock", "-n", str(busy), "-c", "true"])
     assert result.returncode == 3
-    probe = subprocess.run(["flock", "-n", str(busy), "-c", "true"])
     assert probe.returncode == 0, "busy admission lock leaked while host was contended"
 
 
@@ -1142,11 +1155,9 @@ exec /usr/bin/flock "$@"
 def test_busy_shared_service_lock_defers_before_compose(tmp_path):
     env, log = base(tmp_path)
     busy = tmp_path / "busy.lock"
-    holder = _lock_holder(busy, mode="-s", seconds="2")
-    time.sleep(0.05)
     env.update(BUSY_LOCK_FILE=str(busy), BUSY_LOCK_TIMEOUT="1")
-    result = run(env)
-    holder.wait(timeout=3)
+    with _hold_flock(busy, fcntl.LOCK_SH):
+        result = run(env)
     assert result.returncode == 3
     assert log.read_text().count("pull ") == 2
     assert "compose" not in log.read_text()
@@ -1538,28 +1549,6 @@ exit 0
     assert (state / "last_good_release").read_text().splitlines()[0] == "abc123456789"
 
 
-def test_rollback_proceeds_when_image_set_unchanged(tmp_path):
-    # Positive control for the image-set guard above: this scenario is
-    # already covered by test_probe_failure_rolls_back_entire_group_and_
-    # preserves_good (same RELEASE_MANIFEST file/images reused across both
-    # releases, probe forced to fail, rollback must still complete and
-    # restore last_good_sha to the previous release). Re-asserted here next
-    # to the new guard test so the "sets identical -> rollback unaffected"
-    # contract is visible in one place, without duplicating the scenario logic.
-    env, log = base(tmp_path)
-    assert run(env).returncode == 0
-    env["D3_RELEASE_TAG"] = "def567890123"
-    mock_curl(Path(env["CURL_BIN"]), "500")
-    log.write_text("")
-    result = run(env)
-    assert result.returncode != 0
-    out = result.stdout + result.stderr
-    assert "image set changed" not in out
-    lines = log.read_text().splitlines()
-    assert sum(line.endswith(" up -d") for line in lines) == 2
-    assert (Path(env["STATE_DIR"]) / "last_good_sha").read_text().strip() == "abc123456789"
-
-
 COMPOSE_ONESHOT_SERVICES = ("app", "migrate")
 
 
@@ -1652,7 +1641,6 @@ def _oneshot_base(tmp_path, *, oneshot_services: str = "migrate"):
         ("valid_forward", "migrate", "forward"),
         ("valid_rollback", "migrate", "rollback"),
         ("invalid_forward", "nosuch", "forward"),
-        ("invalid_rollback_unreachable", "nosuch", "forward"),
         ("all_oneshot_rollback", "app migrate", "rollback"),
     ],
 )
@@ -1696,7 +1684,7 @@ def test_oneshot_services_axis1(tmp_path, case, oneshot_services, phase):
         _assert_compose_up_services(
             up_lines[1], include=("app",), exclude=("migrate",),
         )
-    elif case in {"invalid_forward", "invalid_rollback_unreachable"}:
+    elif case == "invalid_forward":
         assert result.returncode != 0, out
         assert "nosuch" in out.lower()
         assert not up_lines

@@ -788,7 +788,10 @@ def test_compose_project_bind_detection_uses_real_docker_format_output(tmp_path)
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), DockerAPI)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
+    server_thread.start()
     wrapper = tmp_path / "docker-wrapper"
     write_exec(
         wrapper,
@@ -830,6 +833,7 @@ printf 'SERVICES=%s\\n' "${FORCE_RECREATE_SERVICES[*]}"
         )
     finally:
         server.shutdown()
+        server_thread.join(timeout=1)
         server.server_close()
 
     assert result.returncode == 0, result.stdout + result.stderr
