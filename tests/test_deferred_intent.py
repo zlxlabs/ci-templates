@@ -6,6 +6,8 @@ file-size 闸把 test_pull_and_deploy.py 锁在 2237 行零余量,本文件承�
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import re
@@ -151,24 +153,31 @@ def _event_lines(env: dict) -> list[dict]:
     return [json.loads(line) for line in text.splitlines() if line]
 
 
+@contextmanager
 def _hold_shared(lock_file: str):
-    return subprocess.Popen(["flock", "-s", lock_file, "sleep", "30"])
+    with open(lock_file, "r") as fd:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        try:
+            yield fd
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+@contextmanager
 def _hold_exclusive(lock_file: str):
-    return subprocess.Popen(["flock", "-x", lock_file, "sleep", "30"])
+    with open(lock_file, "a+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield fd
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def test_busy_lock_timeout_writes_intent_with_whitelist_and_mode_0600(tmp_path):
     """(a)(c)(g) 忙锁 flock -w 超时分支(原 :731)写入意图,白名单逐键、0600、无 webhook 泄漏。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "busy lock not acquired within budget" in res.stdout
@@ -188,13 +197,8 @@ def test_busy_lock_timeout_writes_intent_with_whitelist_and_mode_0600(tmp_path):
 def test_host_lock_budget_writes_intent(tmp_path):
     """(a) 整机锁占满预算分支(原 :726)同样写入意图。"""
     env = _intent_env(tmp_path, timeout="2")
-    holder = _hold_exclusive(env["HOST_LOCK"])
-    try:
-        time.sleep(0.5)
+    with _hold_exclusive(env["HOST_LOCK"]):
         res = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "host deploy lock busy through the whole" in res.stdout
@@ -208,10 +212,7 @@ def test_host_lock_budget_writes_intent(tmp_path):
 def test_run_number_attempt_monotonic_overwrite_and_supersede(tmp_path):
     """(b)(c) 更大 run 覆盖;更小不覆盖且 superseded;同 run 更高 attempt 覆盖。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
-
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "100"
         env["D3_RUN_ATTEMPT"] = "1"
         first = _run(env)
@@ -247,9 +248,6 @@ def test_run_number_attempt_monotonic_overwrite_and_supersede(tmp_path):
         assert final["run_number"] == 101
         assert final["run_attempt"] == 2
         _assert_no_webhook_leak(rerun, env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     events = _event_lines(env)
     kinds = [row["event"] for row in events]
@@ -273,13 +271,8 @@ def _script_path(env: dict) -> Path:
 def test_accepted_installs_executing_script_bytes(tmp_path):
     """(e) accepted 时安装正在执行的脚本,字节与权限 0700 与源文件相同。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: accepted" in res.stdout
@@ -300,9 +293,7 @@ def test_accepted_installs_executing_script_bytes(tmp_path):
 def test_superseded_does_not_install_script(tmp_path):
     """superseded 时不装任何脚本。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "200"
         first = _run(env)
         assert first.returncode == 3, first.stdout + first.stderr
@@ -310,9 +301,6 @@ def test_superseded_does_not_install_script(tmp_path):
         kept_bytes = kept.read_bytes()
         env["D3_RUN_NUMBER"] = "50"
         older = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert older.returncode == 3, older.stdout + older.stderr
     assert "[deploy][evidence] intent: superseded" in older.stdout
@@ -324,9 +312,7 @@ def test_superseded_does_not_install_script(tmp_path):
 def test_script_install_failure_emits_write_failed_and_keeps_intent(tmp_path):
     """(e) 安装失败时 write-failed,已发布意图字节不变。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
         first = _run(env)
         assert first.returncode == 3, first.stdout + first.stderr
@@ -346,9 +332,6 @@ def test_script_install_failure_emits_write_failed_and_keeps_intent(tmp_path):
         assert _intent_path(env).read_bytes() == before
         assert json.loads(before)["run_number"] == 50
         _assert_no_webhook_leak(second, env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
 
 def test_intent_dir_not_writable_emits_write_failed(tmp_path):
@@ -356,13 +339,8 @@ def test_intent_dir_not_writable_emits_write_failed(tmp_path):
     env = _intent_env(tmp_path)
     blocker = _home(env) / ".d3-converge"
     blocker.write_text("not-a-directory\n")
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: write-failed" in res.stdout
@@ -419,13 +397,8 @@ def test_disabled_does_not_create_d3_converge(tmp_path):
     """
     env = _intent_env(tmp_path)
     env.pop("INTENT_FILE_ENABLED", None)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "DEFERRED" in res.stdout
@@ -461,15 +434,10 @@ def test_disabled_without_sibling_script_still_defers(tmp_path):
     env = _intent_env(tmp_path)
     env.pop("INTENT_FILE_ENABLED", None)
     script = _copy_script_alone(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = subprocess.run(
             ["bash", str(script)], env=env, capture_output=True, text=True
         )
-    finally:
-        holder.terminate()
-        holder.wait()
     assert res.returncode == 3, res.stdout + res.stderr
     assert "DEFERRED" in res.stdout
     assert "intent:" not in res.stdout
@@ -489,18 +457,21 @@ def test_intent_lock_waits_then_writes(tmp_path):
     """后台持有 intents.lock 时写入必须阻塞等待，锁释放后 accepted。"""
     env = _intent_env(tmp_path)
     lock = _prepare_intent_lock(env)
-    busy = _hold_shared(env["BUSY_LOCK_FILE"])
-    holder = subprocess.Popen(["flock", "-x", str(lock), "sleep", "3"])
-    try:
-        time.sleep(0.4)
-        start = time.monotonic()
-        res = _run(env)
-        elapsed = time.monotonic() - start
-    finally:
-        holder.terminate()
-        holder.wait()
-        busy.terminate()
-        busy.wait()
+    release = threading.Event()
+    with _hold_shared(env["BUSY_LOCK_FILE"]), _hold_exclusive(str(lock)) as held_fd:
+        def _release_later() -> None:
+            if not release.wait(2.6):
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+
+        releaser = threading.Thread(target=_release_later)
+        releaser.start()
+        try:
+            start = time.monotonic()
+            res = _run(env)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+            releaser.join()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: accepted" in res.stdout
@@ -514,18 +485,10 @@ def test_intent_lock_timeout_emits_write_failed(tmp_path):
     env = _intent_env(tmp_path)
     env["INTENT_LOCK_TIMEOUT"] = "2"
     lock = _prepare_intent_lock(env)
-    busy = _hold_shared(env["BUSY_LOCK_FILE"])
-    holder = subprocess.Popen(["flock", "-x", str(lock), "sleep", "20"])
-    try:
-        time.sleep(0.4)
+    with _hold_shared(env["BUSY_LOCK_FILE"]), _hold_exclusive(str(lock)):
         start = time.monotonic()
         res = _run(env)
         elapsed = time.monotonic() - start
-    finally:
-        holder.terminate()
-        holder.wait()
-        busy.terminate()
-        busy.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: write-failed" in res.stdout
@@ -539,7 +502,6 @@ def test_intent_lock_timeout_emits_write_failed(tmp_path):
 def test_concurrent_writes_keep_larger_run_number(tmp_path):
     """两个子进程同时 deferred 写不同 run_number，最终文件保留较大的那个。"""
     env = _intent_env(tmp_path)
-    busy = _hold_shared(env["BUSY_LOCK_FILE"])
     results: dict[int, subprocess.CompletedProcess] = {}
 
     def worker(run_number: int) -> None:
@@ -547,8 +509,7 @@ def test_concurrent_writes_keep_larger_run_number(tmp_path):
         child["D3_RUN_NUMBER"] = str(run_number)
         results[run_number] = _run(child)
 
-    try:
-        time.sleep(0.4)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         t_small = threading.Thread(target=worker, args=(10,))
         t_large = threading.Thread(target=worker, args=(20,))
         t_small.start()
@@ -556,9 +517,6 @@ def test_concurrent_writes_keep_larger_run_number(tmp_path):
         t_small.join(timeout=20)
         t_large.join(timeout=20)
         assert not t_small.is_alive() and not t_large.is_alive()
-    finally:
-        busy.terminate()
-        busy.wait()
 
     assert results[10].returncode == 3, results[10].stdout + results[10].stderr
     assert results[20].returncode == 3, results[20].stdout + results[20].stderr
@@ -572,9 +530,7 @@ def test_concurrent_writes_keep_larger_run_number(tmp_path):
 def test_accepted_replace_deletes_old_script(tmp_path):
     """成功替换后旧脚本删除、新脚本存在。"""
     env = _intent_env(tmp_path)
-    holder = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.5)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
         first = _run(env)
         assert first.returncode == 3, first.stdout + first.stderr
@@ -582,9 +538,6 @@ def test_accepted_replace_deletes_old_script(tmp_path):
         assert old_path.is_file()
         env["D3_RUN_NUMBER"] = "80"
         second = _run(env)
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert second.returncode == 3, second.stdout + second.stderr
     assert "[deploy][evidence] intent: accepted" in second.stdout
@@ -604,9 +557,7 @@ def test_events_unwritable_does_not_replace_intent(tmp_path):
     在 euid=0 下无效，gate quality job 以 root 跑会假绿）。
     """
     env = _intent_env(tmp_path)
-    busy = _hold_shared(env["BUSY_LOCK_FILE"])
-    try:
-        time.sleep(0.4)
+    with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
         first = _run(env)
         assert first.returncode == 3, first.stdout + first.stderr
@@ -631,6 +582,3 @@ def test_events_unwritable_does_not_replace_intent(tmp_path):
         ).read_bytes()
         assert not _script_path(env).exists()
         _assert_no_webhook_leak(second, env)
-    finally:
-        busy.terminate()
-        busy.wait()

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -212,8 +213,15 @@ def _event_rows(env: dict) -> list[dict]:
     ]
 
 
-def _curl_argv(env: dict) -> str:
-    return Path(env["_CURL_ARGV"]).read_text()
+_MKTEMP_PATH_RE = re.compile(r"/tmp\.[A-Za-z0-9]{10}(?=$|[\s/\"'])")
+
+
+def _curl_argv(env: dict | Path) -> str:
+    if isinstance(env, Path):
+        path = env / "curl.log" if env.is_dir() else env
+    else:
+        path = Path(env["_CURL_ARGV"])
+    return _MKTEMP_PATH_RE.sub("/tmp.<mktemp>", path.read_text())
 
 
 def _run_count(logs: dict[str, Path]) -> int:
@@ -547,13 +555,12 @@ def test_converge_lock_held_exits_0_without_touching_intent(tmp_path):
     before = _intent_path(env).read_bytes()
     lock = _home(env) / ".d3-converge" / "converge.lock"
     lock.touch()
-    holder = subprocess.Popen(["flock", "-x", str(lock), "sleep", "30"])
-    try:
-        time.sleep(0.2)
-        res = _run_converge(env)
-    finally:
-        holder.terminate()
-        holder.wait()
+    with lock.open("a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            res = _run_converge(env)
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
 
     assert res.returncode == 0, res.stdout + res.stderr
     assert "[converge] another instance running" in res.stdout
@@ -847,6 +854,24 @@ def test_unreadable_busy_lock_passes_through_with_real_flock(tmp_path):
     assert _load_intent(env)["status"] == "failed"
     assert "P1" in _curl_argv(env)
     _assert_no_webhook_leak(result, env)
+
+
+def test_curl_argv_normalizes_mktemp_path_and_preserves_dev_null(tmp_path):
+    """_curl_argv 归一化 mktemp 随机名避免 P0/P1 假红，并保留 /dev/null 与正文标记。"""
+    log = tmp_path / "curl.argv"
+    log.write_text("-o\n/dev/null\n-K\n/tmp/tmp.nYP0Af34we\n")
+    argv = _curl_argv({"_CURL_ARGV": str(log)})
+    assert "-o\n/dev/null\n" in argv
+    assert "/tmp/tmp.<mktemp>" in argv
+    assert "P0" not in argv
+
+    payload_log = tmp_path / "curl-payload.argv"
+    payload_log.write_text(
+        '-o\n/tmp/tmp.aP1bc23456\n--data-binary\n{"text":"P0"}\n'
+    )
+    payload_argv = _curl_argv({"_CURL_ARGV": str(payload_log)})
+    assert "P1" not in payload_argv
+    assert '{"text":"P0"}' in payload_argv
 
 
 def test_systemd_unit_templates_oneshot_and_timer_interval():
