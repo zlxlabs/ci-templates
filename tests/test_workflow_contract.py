@@ -842,6 +842,9 @@ def test_no_direct_channel_posting_remains_in_template():
     assert "FEISHU_WEBHOOK" not in text
     assert "msg_type" not in text
     assert "interactive" not in text
+    for token in ("is not configured", "response parse failed",
+                  "request failed or timed out", "swallowed", "skip notify"):
+        assert token not in text
 
 
 def test_failure_side_notify_assembles_emit_expected_fields(tmp_path):
