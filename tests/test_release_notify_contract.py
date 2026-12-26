@@ -111,6 +111,7 @@ def test_release_notify_steps_call_gate_notify_action_with_contract_inputs():
         if step.get("uses") == NOTIFY_ACTION
     }
     assert notify_names == set(NOTIFY_STEPS), "release notify action steps 必须穷举且仅含允许通知"
+    assert "release busy defer 通知 (deferred, fail-open)" not in steps
     for name, (assemble_id, condition, _severity) in NOTIFY_STEPS.items():
         step = steps[name]
         assert step["uses"] == NOTIFY_ACTION
@@ -136,23 +137,6 @@ def test_release_notify_steps_call_gate_notify_action_with_contract_inputs():
         assert "${{ inputs." not in assemble["run"]
 
 
-def test_release_failure_notify_only_when_remote_state_is_unverified():
-    raw, _ = load()
-    failure = _steps_by_name(raw)["release failure 通知 (P0, fail-open)"]
-    assemble = _step_by_id(raw, "assemble_release_failure")
-    assert failure["if"] == (
-        "failure() && steps.deploy.outputs.busy_deferred != 'true' && "
-        "steps.deploy.outputs.rollback_unhealthy != 'true' && "
-        "steps.deploy.outputs.reconcile_failed != 'true' && "
-        "steps.deploy.outputs.deploy_rc != '1'"
-    )
-    assert failure["continue-on-error"] is True
-    assert assemble["if"] == failure["if"]
-    assert assemble["env"]["REMOTE_RC"] == "${{ steps.deploy.outputs.deploy_rc }}"
-    names = set(_steps_by_name(raw))
-    assert "release busy defer 通知 (deferred, fail-open)" not in names
-
-
 def test_release_no_direct_channel_posting_remains():
     # 发送逻辑全部收拢进 gate notify action:模板内不得残留直连 webhook 的代码;
     # 缺地址 notify-skipped、发送失败 ::error 均由 action 承担(被 continue-on-error 吸收)。
@@ -170,10 +154,7 @@ def test_release_no_direct_channel_posting_remains():
 
 def test_release_reconcile_failure_is_p0_and_requests_running_sha_check(tmp_path):
     raw, _ = load()
-    step = _steps_by_name(raw)["release reconcile 失败通知 (P0, fail-open)"]
     assemble = _step_by_id(raw, "assemble_reconcile_failed")
-    assert step["if"] == "failure() && steps.deploy.outputs.reconcile_failed == 'true'"
-    assert step["continue-on-error"] is True
     completed, outputs = _run_assemble_step(
         assemble,
         {

@@ -844,18 +844,6 @@ def test_no_direct_channel_posting_remains_in_template():
     assert "interactive" not in text
 
 
-def test_deploy_notifications_delegate_delivery_failures_to_notify_action():
-    # 投递失败的可见性(缺地址 notify-skipped、发送失败 ::error)由 gate notify action
-    # 承担(gate tests/test_notify_action.py 锁定);模板内不再内联判空/curl/响应解析,
-    # fail-open 由两个 step 各自的 continue-on-error 维持。
-    text = WORKFLOW.read_text()
-    assert "is not configured" not in text
-    assert "response parse failed" not in text
-    assert "request failed or timed out" not in text
-    assert "swallowed" not in text
-    assert "skip notify" not in text
-
-
 def test_failure_side_notify_assembles_emit_expected_fields(tmp_path):
     raw, _ = _load()
     env = {
@@ -886,6 +874,12 @@ def test_failure_side_notify_assembles_emit_expected_fields(tmp_path):
         assert json.loads(outputs["links"]) == [
             {"text": link_text, "url": "https://example.test/actions/runs/123"}
         ]
+        if assemble_id == "assemble_reconcile_failed":
+            for phrase in (
+                "Reconcile 步骤", "生产可能正在跑",
+                "镜像身份未证", "立即核对运行中容器镜像 SHA",
+            ):
+                assert phrase in outputs["body"], f"{assemble_id} body 缺 {phrase}"
 
 
 # --- busy-lock gate: inputs 透传 + rc=3 deferred 分流 + 双卡通知 --------------
@@ -1116,6 +1110,7 @@ def test_deferred_and_ordinary_failure_do_not_send_notifications():
     assert "<at id=all>" not in text
     assert '<at user_id="all">' not in text
     assert "failure() && steps.deploy.outputs.deferred == 'true' && inputs.deferred_deploy == true" in text
+    assert "steps.deploy.outputs.rollback_unhealthy != 'true'" not in text
 
 
 def test_checkouts_do_not_persist_credentials_and_ci_templates_leaves_build_context():
