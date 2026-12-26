@@ -10,6 +10,7 @@ Contract (eng-review A3 / T4):
 docker / curl are mocked so no real daemon or network is touched. The script
 honours DOCKER_BIN / CURL_BIN overrides for exactly this reason.
 """
+import fcntl
 import json
 import os
 import stat
@@ -1143,7 +1144,14 @@ def test_concurrent_same_host_deploys_serialize(tmp_path):
     t1 = threading.Thread(target=worker, args=("A",))
     t2 = threading.Thread(target=worker, args=("B",))
     t1.start()
-    time.sleep(0.05)  # ensure A grabs the lock first
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if event_log.exists() and "enter:A" in event_log.read_text().splitlines():
+            break
+        time.sleep(0.01)
+    assert event_log.exists() and "enter:A" in event_log.read_text().splitlines(), (
+        "A did not enter critical section before starting B"
+    )
     t2.start()
     t1.join()
     t2.join()
@@ -1300,9 +1308,8 @@ def test_busy_lock_held_defers_untouched(tmp_path):
     env["BUSY_LOCK_FILE"] = str(lock_file)
     env["BUSY_LOCK_TIMEOUT"] = "1"
 
-    holder = subprocess.Popen(["flock", "-s", str(lock_file), "sleep", "5"])
-    try:
-        time.sleep(0.5)  # ensure the holder has actually grabbed the shared lock
+    with open(lock_file, "rb") as fd:
+        fcntl.flock(fd, fcntl.LOCK_SH)
         res = _run(env)
         assert res.returncode == 3, res.stdout + res.stderr
         log = Path(env["DOCKER_LOG"]).read_text()
@@ -1312,9 +1319,6 @@ def test_busy_lock_held_defers_untouched(tmp_path):
         assert not good.exists()
         assert not (Path(env["STATE_DIR"]) / "last_deploy_result.json").exists()
         assert "DEFERRED" in res.stdout
-    finally:
-        holder.terminate()
-        holder.wait()
 
 
 def test_busy_lock_released_within_budget_deploys(tmp_path):
@@ -1327,14 +1331,29 @@ def test_busy_lock_released_within_budget_deploys(tmp_path):
     env["BUSY_LOCK_FILE"] = str(lock_file)
     env["BUSY_LOCK_TIMEOUT"] = "15"
 
-    holder = subprocess.Popen(["flock", "-s", str(lock_file), "sleep", "2"])
-    try:
-        time.sleep(0.5)
-        res = _run(env)
-        assert res.returncode == 0, res.stdout + res.stderr
-    finally:
-        holder.terminate()
-        holder.wait()
+    docker_log = Path(env["DOCKER_LOG"])
+    results = {}
+    with open(lock_file, "rb") as fd:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        t = threading.Thread(target=lambda: results.setdefault("res", _run(env)))
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if docker_log.exists() and "pull " in docker_log.read_text():
+                    break
+                time.sleep(0.01)
+            assert docker_log.exists() and "pull " in docker_log.read_text(), (
+                "pre-pull did not run before waiting on busy lock"
+            )
+            t.join(timeout=0.2)
+            assert t.is_alive(), "deploy should block while busy lock is held"
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        t.join(timeout=15)
+        assert not t.is_alive(), "deploy script did not finish within 15s"
+    res = results["res"]
+    assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_busy_lock_missing_file_warns_and_proceeds(tmp_path):
@@ -1409,27 +1428,26 @@ def test_host_lock_contention_keeps_admission_open(tmp_path):
     env["BUSY_LOCK_TIMEOUT"] = "15"
     host_lock = Path(env["HOST_LOCK"])
 
-    holder = subprocess.Popen(["flock", "-x", str(host_lock), "sleep", "2"])
     results = {}
 
     def worker():
         results["res"] = _run(env)
 
-    try:
-        time.sleep(0.5)  # holder has grabbed the host lock by now
+    with open(host_lock, "ab") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         t = threading.Thread(target=worker)
         t.start()
-        time.sleep(1.0)  # script should be past its first attempt: busy lock
-                          # already released, sleeping before the next retry
-        probe = subprocess.run(["flock", "-n", "-s", str(lock_file), "true"])
-        assert probe.returncode == 0, (
-            "admission must stay open while the script is only waiting on the host lock"
-        )
+        try:
+            time.sleep(1.0)  # script should be past its first attempt: busy lock
+                              # already released, sleeping before the next retry
+            probe = subprocess.run(["flock", "-n", "-s", str(lock_file), "true"])
+            assert probe.returncode == 0, (
+                "admission must stay open while the script is only waiting on the host lock"
+            )
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
         t.join(timeout=15)
         assert not t.is_alive(), "deploy script did not finish within 15s"
-    finally:
-        holder.terminate()
-        holder.wait()
 
     res = results["res"]
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1447,15 +1465,11 @@ def test_host_lock_held_past_budget_defers(tmp_path):
     env["BUSY_LOCK_TIMEOUT"] = "2"
     host_lock = Path(env["HOST_LOCK"])
 
-    holder = subprocess.Popen(["flock", "-x", str(host_lock), "sleep", "12"])
-    try:
-        time.sleep(0.5)  # holder has grabbed the host lock by now
+    with open(host_lock, "ab") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         start = time.monotonic()
         res = _run(env)
         elapsed = time.monotonic() - start
-    finally:
-        holder.terminate()
-        holder.wait()
 
     assert res.returncode == 3, res.stdout + res.stderr
     # 2s 预算 + 重试循环里 clamp 后的等待,应该在 4.5s 内 deferred(留了余量,不是脆弱计时);
@@ -2147,11 +2161,14 @@ def test_reconcile_docker_timeout_returns_rc5(tmp_path):
     mock_dir.mkdir()
     env = _base_env(tmp_path, mock_dir=mock_dir, status="200")
     env["RECONCILE_CMD_TIMEOUT"] = "1"
+    expected_ref = f'{env["ACR_IMAGE"]}:{env["GIT_SHA"]}'
     docker = Path(env["DOCKER_BIN"])
     _write_exec(
         docker,
         "#!/bin/bash\n"
-        'if [ "$1" = inspect ] || { [ "$1" = image ] && [ "$2" = inspect ]; }; then sleep 8; fi\n'
+        'if [ "$1" = inspect ] || { [ "$1" = image ] && [ "$2" = inspect ] && '
+        f'[ "$3" = "{expected_ref}" ] && [ "$4" = "--format" ] && [ "$5" = "{{{{.Id}}}}" ]; }}; '
+        "then sleep 8; fi\n"
         + docker.read_text().split("\n", 1)[1],
     )
     result = _run(env, timeout=20)

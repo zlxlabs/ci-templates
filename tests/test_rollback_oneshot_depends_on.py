@@ -55,6 +55,7 @@ def _prepare_project(tmp_path: Path, docker: str, *, release: bool):
   app:
     image: {image_name}:${{D3_RELEASE_TAG:?D3_RELEASE_TAG is required}}
     command: ["sh", "-c", "sleep 3600"]
+    stop_grace_period: 200ms  # Compose truncates sub-second to 0s (immediate SIGKILL); placeholder app only, never migrate
     labels:
       rollback-test.release: ${{D3_RELEASE_TAG}}
     depends_on:
@@ -75,6 +76,7 @@ volumes:
   app:
     image: {image_name}:latest
     command: ["sh", "-c", "sleep 3600"]
+    stop_grace_period: 200ms  # Compose truncates sub-second to 0s (immediate SIGKILL); placeholder app only, never migrate
     labels:
       rollback-test.release: ${{GIT_SHA}}
     depends_on:
