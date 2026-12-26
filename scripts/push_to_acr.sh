@@ -228,10 +228,91 @@ for name in PIP_INDEX_URL PIP_TRUSTED_HOST; do
     cache_build_args+=(--build-arg "${name}=${!name}")
   fi
 done
-cache_secret=()
-if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != *[,$'\n'\"]* && -f "$UV_CONFIG_FILE" && -r "$UV_CONFIG_FILE" ]]; then
-  cache_secret+=(--secret "id=uv_config,src=${UV_CONFIG_FILE}")
-fi
+
+# Backups for uv.lock files rewritten only for the duration of this process.
+# Empty means nothing was touched. The EXIT trap restores them byte-for-byte.
+uv_lock_backup_dir=""
+
+restore_rewritten_uv_locks() {
+  local dir="${uv_lock_backup_dir:-}"
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  local i=0 path
+  while [[ -f "$dir/$i.path" && -f "$dir/$i.orig" ]]; do
+    path="$(<"$dir/$i.path")"
+    if ! cp -a -- "$dir/$i.orig" "$path"; then
+      echo "::error::failed to restore uv.lock: ${path} (backup remains at ${dir})" >&2
+      return 1
+    fi
+    i=$((i + 1))
+  done
+  rm -rf -- "$dir"
+  uv_lock_backup_dir=""
+}
+
+# Point locked PyPI artifact URLs at the LAN cache for this build only.
+# uv.lock stores https://files.pythonhosted.org/packages/<hash>/<file>. The cache
+# serves that same path at <cache_base>/packages/<hash>/<file> (nginx
+# `location /packages/` proxies to files.pythonhosted.org/packages/). Replacing
+# the host with <cache_base>/packages/ would request /packages/packages/ and 404.
+# cache_base is PIP_INDEX_URL with a trailing /simple or /simple/ removed.
+# A non-simple index is left alone with a warning. No uv.lock, or an unwritable
+# one, is not an error. .git is not scanned. EXIT restores the original bytes.
+rewrite_uv_locks_for_pypi_cache() {
+  local index="${PIP_INDEX_URL:-}"
+  [[ -n "$index" ]] || return 0
+
+  local base=""
+  case "$index" in
+    */simple/) base="${index%/simple/}" ;;
+    */simple) base="${index%/simple}" ;;
+    *)
+      echo "::warning::PIP_INDEX_URL does not end with /simple or /simple/; skipping uv.lock cache rewrite" >&2
+      return 0
+      ;;
+  esac
+  base="${base%/}"
+  local packages_prefix="${base}/packages/"
+
+  local -a locks=()
+  local path
+  while IFS= read -r -d '' path; do
+    locks+=("$path")
+  done < <(find "$BUILD_CONTEXT" -name .git -type d -prune -o -type f -name uv.lock -print0 | sort -z)
+
+  local -a writable=()
+  if [[ ${#locks[@]} -gt 0 ]]; then
+    for path in "${locks[@]}"; do
+      if [[ -w "$path" ]]; then
+        writable+=("$path")
+      else
+        echo "::warning::uv.lock is not writable; skipping cache rewrite: ${path}" >&2
+      fi
+    done
+  fi
+  [[ ${#writable[@]} -gt 0 ]] || return 0
+
+  uv_lock_backup_dir="$(mktemp -d "${TMPDIR:-/tmp}/push-to-acr-uvlock.XXXXXX")"
+  trap restore_rewritten_uv_locks EXIT
+
+  local i=0
+  for path in "${writable[@]}"; do
+    cp -a -- "$path" "$uv_lock_backup_dir/$i.orig"
+    printf '%s\n' "$path" > "$uv_lock_backup_dir/$i.path"
+    i=$((i + 1))
+  done
+
+  for path in "${writable[@]}"; do
+    UV_LOCK_PATH="$path" PACKAGES_PREFIX="$packages_prefix" python3 -I -c '
+import os
+import pathlib
+path = pathlib.Path(os.environ["UV_LOCK_PATH"])
+old = b"https://files.pythonhosted.org/packages/"
+prefix = os.environ["PACKAGES_PREFIX"].encode()
+path.write_bytes(path.read_bytes().replace(old, prefix))
+'
+  done
+  echo "[push] rewriting ${#writable[@]} uv.lock file(s) to the PyPI cache for this image build"
+}
 
 build_classic_docker_image() {
   "$DOCKER_BIN" build \
@@ -243,7 +324,9 @@ build_classic_docker_image() {
     "${BUILD_CONTEXT}"
 }
 
-# Registry cache build uses one stable builder and falls back without cache on any buildx failure.
+# Registry cache build. Only builder init failure falls back to classic docker
+# build. A failing `buildx build` is the real build error and must fail this
+# script; a silent classic rebuild hides it and burns another full build.
 build_registry_cached_image() {
   CACHE_REF="${LOCAL_REGISTRY}/${ACR_NAMESPACE}/${IMAGE_NAME}:buildcache"
 
@@ -255,20 +338,17 @@ build_registry_cached_image() {
     fi
   fi
 
-  if ! "$DOCKER_BIN" buildx build \
+  "$DOCKER_BIN" buildx build \
     --builder "$BUILDER_NAME" \
     --provenance=false \
     --sbom=false \
-    --build-arg "GIT_SHA=${GIT_SHA}" "${cache_build_args[@]}" "${extra_build_options[@]}" "${cache_secret[@]}" \
+    --build-arg "GIT_SHA=${GIT_SHA}" "${cache_build_args[@]}" "${extra_build_options[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
     --cache-from "type=registry,ref=${CACHE_REF}" \
     --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
     --load \
-    "${BUILD_CONTEXT}"; then
-    echo "::warning::buildx build failed; falling back to classic docker build"
-    build_classic_docker_image
-  fi
+    "${BUILD_CONTEXT}"
 }
 
 print_toolchain_fingerprint
@@ -294,6 +374,7 @@ else
     exit 1
   fi
   echo "[push] building ${sha_ref}"
+  rewrite_uv_locks_for_pypi_cache
   if [ -n "$LOCAL_REGISTRY" ]; then
     build_registry_cached_image
   else
