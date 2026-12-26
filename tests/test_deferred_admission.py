@@ -133,7 +133,7 @@ def test_online_deploy_admits_identity_before_first_compose_and_is_idempotent(tm
 def test_same_identity_deferred_retry_replaces_online_admission_with_payload(tmp_path):
     """SSH 255 重试撞忙锁时，同身份 admitted 必须变成可重放 pending。"""
     env = _with_deferred_identity(_intent_env(tmp_path), 215)
-    env["BUSY_LOCK_TIMEOUT"] = "2"
+    env["BUSY_LOCK_TIMEOUT"] = "1"
     latest = tmp_path / "same-identity-latest"
     running = tmp_path / "same-identity-running"
     docker_log = Path(env["DOCKER_LOG"])
@@ -151,6 +151,7 @@ def test_same_identity_deferred_retry_replaces_online_admission_with_payload(tmp
         holder.wait()
 
     assert retried.returncode == 3, retried.stdout + retried.stderr
+    assert "busy lock not acquired within budget" in retried.stdout
     assert "[deploy][evidence] intent: accepted" in retried.stdout
     pending = json.loads(_intent_path(env).read_text())
     assert pending["status"] == "pending"
@@ -190,6 +191,7 @@ def test_malformed_identity_watermark_fails_closed(tmp_path, mode, field):
     target_run, target_attempt = (276, 1) if field == "run_number" else (275, 2)
     _with_deferred_identity(env, target_run, target_attempt)
     if mode == "deferred":
+        env["BUSY_LOCK_TIMEOUT"] = "1"
         ready = Path(env["BUSY_LOCK_FILE"] + ".malformed-watermark")
         holder = _hold_lock(Path(env["BUSY_LOCK_FILE"]), "-s", ready)
         try:
@@ -198,6 +200,7 @@ def test_malformed_identity_watermark_fails_closed(tmp_path, mode, field):
             holder.terminate()
             holder.wait()
         assert result.returncode == 3, result.stdout + result.stderr
+        assert "busy lock not acquired within budget" in result.stdout
     else:
         result = _run(env)
         assert result.returncode == 7, result.stdout + result.stderr
@@ -287,7 +290,7 @@ def test_online_admission_lock_failure_fails_closed_before_compose(tmp_path):
 def test_deferred_old_run_after_new_online_admission_is_rejected(tmp_path):
     """B 在线接纳后 A 才写延期意图，A 被拒且不得覆盖 B。"""
     env = _with_deferred_identity(_intent_env(tmp_path), 230)
-    env["BUSY_LOCK_TIMEOUT"] = "2"
+    env["BUSY_LOCK_TIMEOUT"] = "1"
     online = _run(env)
     assert online.returncode == 0, online.stdout + online.stderr
     admitted = _intent_path(env).read_bytes()
@@ -302,6 +305,7 @@ def test_deferred_old_run_after_new_online_admission_is_rejected(tmp_path):
         holder.wait()
 
     assert old.returncode == 3, old.stdout + old.stderr
+    assert "busy lock not acquired within budget" in old.stdout
     assert "[deploy][evidence] intent: superseded" in old.stdout
     assert _intent_path(env).read_bytes() == admitted
     assert json.loads(_events_path(env).read_text().splitlines()[-1])["event"] == "superseded"
@@ -310,7 +314,7 @@ def test_deferred_old_run_after_new_online_admission_is_rejected(tmp_path):
 def test_failed_new_admission_does_not_revive_older_deferred_request(tmp_path):
     """B 接纳后部署失败并回滚，旧 deferred A 仍被水位拒绝。"""
     env = _with_deferred_identity(_intent_env(tmp_path), 260)
-    env["BUSY_LOCK_TIMEOUT"] = "2"
+    env["BUSY_LOCK_TIMEOUT"] = "1"
     env["GIT_SHA"] = "failed-version-b"
     previous_good = _seed_prev_good(env, "last-good-base")
     docker_log = Path(env["DOCKER_LOG"])
@@ -334,6 +338,7 @@ def test_failed_new_admission_does_not_revive_older_deferred_request(tmp_path):
         holder.wait()
 
     assert older.returncode == 3, older.stdout + older.stderr
+    assert "busy lock not acquired within budget" in older.stdout
     assert "intent: superseded" in older.stdout
     final = json.loads(_intent_path(env).read_text())
     assert final["run_number"] == 260
