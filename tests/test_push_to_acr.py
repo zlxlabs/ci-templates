@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shlex
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -92,6 +93,11 @@ def _recorded_argv(tmp_path: Path) -> list[list[str]]:
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_pypi_cache_args_and_identity(tmp_path, fallback):
+    """PIP build-args and the build-args identity label reach buildx.
+
+    UV_CONFIG_FILE is not forwarded as a build secret. A failing buildx build is
+    fatal: there is no classic `docker build` afterwards.
+    """
     config = tmp_path / "uv config.toml"
     config.write_text("index config")
     args = tmp_path / "args"
@@ -99,46 +105,61 @@ def test_pypi_cache_args_and_identity(tmp_path, fallback):
     docker = _write_fake_docker(tmp_path, 'if [ "$1" = buildx ] && [ "$2" = build ] && [ "' + str(int(fallback)) + '" = 1 ]; then exit 1; fi\nexit 0\n')
     env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", BUILD_ARGS_FILE=str(args),
                UV_CONFIG_FILE=str(config), PIP_INDEX_URL="https://cache.example/simple", PIP_TRUSTED_HOST="cache.example")
-    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
     calls = _recorded_argv(tmp_path)
     buildx = next(c for c in calls if c[:2] == ["buildx", "build"])
-    assert buildx[buildx.index("--secret") + 1] == f"id=uv_config,src={config}"
-    builds = [buildx] + ([next(c for c in calls if c[0] == "build")] if fallback else [])
-    for build in builds:
-        assert "PIP_INDEX_URL=https://cache.example/simple" in build
-        assert "PIP_TRUSTED_HOST=cache.example" in build
-        assert f"io.zlxlabs.build_args_sha256={hashlib.sha256(args.read_bytes()).hexdigest()}" in build
+    assert "--secret" not in buildx
+    assert not any(arg.startswith("id=uv_config") for arg in buildx)
+    assert "PIP_INDEX_URL=https://cache.example/simple" in buildx
+    assert "PIP_TRUSTED_HOST=cache.example" in buildx
+    assert f"io.zlxlabs.build_args_sha256={hashlib.sha256(args.read_bytes()).hexdigest()}" in buildx
+    assert not any(call[0] == "build" for call in calls)
     if fallback:
-        assert "--secret" not in builds[1]
+        assert result.returncode != 0
+        assert "buildx build failed; falling back" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_business_pypi_args_override_cache(tmp_path, fallback):
+    """BUILD_ARGS_FILE still wins over the cache PIP_* build-args (last --build-arg).
+
+    That precedence is on the buildx argv itself. buildx failure does not add a
+    classic build that could reorder or drop the args.
+    """
     args = tmp_path / "args"
     args.write_text("PIP_INDEX_URL=https://business.example/simple\nPIP_TRUSTED_HOST=business.example\n")
     docker = _write_fake_docker(tmp_path, 'if [ "$1" = buildx ] && [ "$2" = build ] && [ "' + str(int(fallback)) + '" = 1 ]; then exit 1; fi\nexit 0\n')
     env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", BUILD_ARGS_FILE=str(args),
                PIP_INDEX_URL="https://cache.example/simple", PIP_TRUSTED_HOST="cache.example")
-    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
     builds = [c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"] or c[0] == "build"]
-    assert len(builds) == 1 + int(fallback)
-    for build in builds:
-        for name in ("PIP_INDEX_URL", "PIP_TRUSTED_HOST"):
-            values = [build[i + 1] for i, arg in enumerate(build[:-1]) if arg == "--build-arg" and build[i + 1].startswith(name + "=")]
-            assert len(values) == 2
-            assert "cache.example" in values[0]
-            assert "business.example" in values[1]
+    assert len(builds) == 1
+    assert builds[0][:2] == ["buildx", "build"]
+    for name in ("PIP_INDEX_URL", "PIP_TRUSTED_HOST"):
+        values = [builds[0][i + 1] for i, arg in enumerate(builds[0][:-1]) if arg == "--build-arg" and builds[0][i + 1].startswith(name + "=")]
+        assert len(values) == 2
+        assert "cache.example" in values[0]
+        assert "business.example" in values[1]
+    if fallback:
+        assert result.returncode != 0
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("character", [",", '\"', "\n"])
 def test_pypi_secret_unsafe_path_is_skipped(tmp_path, character):
+    """UV_CONFIG_FILE is ignored entirely, including paths that used to be unsafe to pass as a build secret."""
     config = tmp_path / f"uv{character}config.toml"
     config.write_text("index config")
     docker = _write_fake_docker(tmp_path, "exit 0\n")
     env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", UV_CONFIG_FILE=str(config))
-    subprocess.run(["bash", str(SCRIPT)], env=env, check=True, capture_output=True)
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
     build = next(c for c in _recorded_argv(tmp_path) if c[:2] == ["buildx", "build"])
     assert "--secret" not in build
+    assert not any("uv_config" in arg for arg in build)
 
 
 @pytest.mark.parametrize("config", ["", "missing"])
@@ -562,6 +583,8 @@ if [ "$1" = tag ] || [ "$1" = push ]; then exit 0; fi
 
 
 def test_buildx_failure_falls_back_to_classic_build(tmp_path):
+    """Name kept so the old fallback contract stays in the diff. buildx build
+    failure is now fatal: no classic build, no tag, no push."""
     docker = _write_fake_docker(
         tmp_path,
         '''if [ "$1" = buildx ] && [ "$2" = inspect ]; then exit 0; fi
@@ -578,8 +601,8 @@ if [ "$1" = tag ] || [ "$1" = push ]; then exit 0; fi
         capture_output=True,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "::warning::buildx build failed; falling back to classic docker build" in result.stdout
+    assert result.returncode == 1
+    assert "buildx build failed; falling back" not in result.stdout
     assert _recorded_argv(tmp_path) == [
         ["buildx", "inspect", "ci-templates-registry-cache"],
         [
@@ -602,34 +625,17 @@ if [ "$1" = tag ] || [ "$1" = push ]; then exit 0; fi
             "--load",
             str(tmp_path),
         ],
-        [
-            "build",
-            "--provenance=false",
-            "--sbom=false",
-            "--build-arg",
-            "GIT_SHA=abc123",
-            "-f",
-            f"{tmp_path}/Dockerfile",
-            "-t",
-            "registry.example/namespace/service:abc123",
-            str(tmp_path),
-        ],
-        [
-            "tag",
-            "registry.example/namespace/service:abc123",
-            "local.example:5001/namespace/service:abc123",
-        ],
-        ["push", "local.example:5001/namespace/service:abc123"],
-        ["push", "registry.example/namespace/service:abc123"],
     ]
 
 
 def test_fallback_classic_build_failure_is_propagated(tmp_path):
+    """buildx's own status is the script status. Classic build is not invoked,
+    even when it would have failed too — so a green classic cannot mask this."""
     docker = _write_fake_docker(
         tmp_path,
         '''if [ "$1" = buildx ] && [ "$2" = inspect ]; then exit 0; fi
-if [ "$1" = buildx ] && [ "$2" = build ]; then exit 1; fi
-if [ "$1" = build ]; then exit 17; fi
+if [ "$1" = buildx ] && [ "$2" = build ]; then exit 17; fi
+if [ "$1" = build ]; then exit 0; fi
 ''',
     )
 
@@ -642,25 +648,10 @@ if [ "$1" = build ]; then exit 17; fi
 
     assert result.returncode == 17
     recorded = _recorded_argv(tmp_path)
-    # 恰好三次调用:inspect → buildx build(失败) → classic build(失败)。锁死调用
-    # 次数而不只是最后一条,否则「降级路径里多跑了一次 buildx build 才放弃」这类
-    # 回归不会被发现——降级必须只发生一次。
-    assert len(recorded) == 3, f"fallback must happen exactly once, got: {recorded}"
+    assert len(recorded) == 2, f"buildx failure must not fall back, got: {recorded}"
     assert recorded[0] == ["buildx", "inspect", "ci-templates-registry-cache"]
     assert recorded[1][:2] == ["buildx", "build"]
-    assert recorded[-1] == [
-        "build",
-        "--provenance=false",
-        "--sbom=false",
-        "--build-arg",
-        "GIT_SHA=abc123",
-        "-f",
-        f"{tmp_path}/Dockerfile",
-        "-t",
-        "registry.example/namespace/service:abc123",
-        str(tmp_path),
-    ]
-    assert all(call[0] not in {"tag", "push"} for call in recorded)
+    assert all(call[0] not in {"build", "tag", "push"} for call in recorded)
 
 
 def test_local_registry_push_failure_falls_back_to_acr_only(tmp_path):
@@ -860,3 +851,260 @@ if [ "$1" = push ]; then echo "push $2" >> "{calls}"; exit 0; fi
         "tag registry.example/namespace/service:abc123 local.example:5001/namespace/service:abc123",
         "push registry.example/namespace/service:abc123",
     ]
+
+
+# Real uv.lock fragment (colorama 0.4.6 as locked by uv). The wheel/sdist URLs are
+# the bytes a build must see rewritten; the registry source line must stay put.
+_PYPI_HOST = "https://files.pythonhosted.org/packages/"
+_CACHE_PACKAGES = "http://pypi-cache.example:3141/packages/"
+_COLORAMA_SDIST = (
+    "d8/53/6f443c9a4a8358a93a6792e2acffb9d9d5cb0a5cfd8802644b7b1c9a02e4/colorama-0.4.6.tar.gz"
+)
+_COLORAMA_WHEEL = (
+    "d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/"
+    "colorama-0.4.6-py2.py3-none-any.whl"
+)
+_UV_LOCK = (
+    "version = 1\n"
+    "revision = 2\n"
+    'requires-python = ">=3.11"\n'
+    "\n"
+    "[[package]]\n"
+    'name = "colorama"\n'
+    'version = "0.4.6"\n'
+    'source = { registry = "https://pypi.org/simple" }\n'
+    "sdist = { url = \"" + _PYPI_HOST + _COLORAMA_SDIST + "\","
+    ' hash = "sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44",'
+    " size = 27697 }\n"
+    "wheels = [\n"
+    "    { url = \"" + _PYPI_HOST + _COLORAMA_WHEEL + "\","
+    ' hash = "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",'
+    " size = 25335 },\n"
+    "]\n"
+).encode()
+_UV_LOCK_REWRITTEN = _UV_LOCK.replace(_PYPI_HOST.encode(), _CACHE_PACKAGES.encode())
+_SUB_LOCK = (
+    'sdist = { url = "' + _PYPI_HOST + 'aa/bb/sub-only/pkg-1.0.tar.gz", hash = "sha256:abc" }\n'
+).encode()
+_GIT_LOCK = (
+    'sdist = { url = "' + _PYPI_HOST + 'cc/dd/git-only/secret-1.0.tar.gz", hash = "sha256:def" }\n'
+).encode()
+
+
+def _assert_rewritten_lock_bytes(snapshot: bytes) -> None:
+    assert snapshot == _UV_LOCK_REWRITTEN
+    assert _CACHE_PACKAGES.encode() + _COLORAMA_SDIST.encode() in snapshot
+    assert _CACHE_PACKAGES.encode() + _COLORAMA_WHEEL.encode() in snapshot
+    assert b"/packages/packages/" not in snapshot
+    assert b"files.pythonhosted.org" not in snapshot
+    assert b'https://pypi.org/simple' in snapshot
+    assert b"//packages/" not in snapshot
+
+
+def test_uv_lock_rewritten_during_build_and_restored(tmp_path):
+    """Producer bytes: fake docker reads the rewritten lock and the build argv.
+
+    /simple and /simple/ both become <cache_base>/packages/<original path>.
+    A nested uv.lock is rewritten; one inside .git is not. EXIT restores both
+    touched files to their original bytes. No uv_config secret is passed.
+    """
+    scratch = tmp_path / "scratch-tmp"
+    scratch.mkdir()
+    root = tmp_path / "ctx"
+    nested = root / "pkg"
+    git_dir = root / ".git"
+    nested.mkdir(parents=True)
+    git_dir.mkdir()
+    root_lock = root / "uv.lock"
+    nested_lock = nested / "uv.lock"
+    git_lock = git_dir / "uv.lock"
+    root_lock.write_bytes(_UV_LOCK)
+    nested_lock.write_bytes(_SUB_LOCK)
+    git_lock.write_bytes(_GIT_LOCK)
+    seen_root = tmp_path / "seen-root"
+    seen_nested = tmp_path / "seen-nested"
+    seen_git = tmp_path / "seen-git"
+    docker = _write_fake_docker(
+        root,
+        "if [ \"$1\" = buildx ] && [ \"$2\" = inspect ]; then exit 0; fi\n"
+        "if [ \"$1\" = build ] || { [ \"$1\" = buildx ] && [ \"$2\" = build ]; }; then\n"
+        f"  cp {shlex.quote(str(root_lock))} {shlex.quote(str(seen_root))}\n"
+        f"  cp {shlex.quote(str(nested_lock))} {shlex.quote(str(seen_nested))}\n"
+        f"  cp {shlex.quote(str(git_lock))} {shlex.quote(str(seen_git))}\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$1\" = tag ] || [ \"$1\" = push ]; then exit 0; fi\n",
+    )
+    for index in (
+        "http://pypi-cache.example:3141/simple/",
+        "http://pypi-cache.example:3141/simple",
+    ):
+        for path in (seen_root, seen_nested, seen_git, root / "docker-argv.log"):
+            path.unlink(missing_ok=True)
+        root_lock.write_bytes(_UV_LOCK)
+        nested_lock.write_bytes(_SUB_LOCK)
+        env = _env(
+            root, docker, PIP_INDEX_URL=index, PIP_TRUSTED_HOST="pypi-cache.example",
+            UV_CONFIG_FILE=str(tmp_path / "uv.toml"), TMPDIR=str(scratch),
+        )
+        (tmp_path / "uv.toml").write_text("[[proxy-index]]\n")
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        _assert_rewritten_lock_bytes(seen_root.read_bytes())
+        assert seen_nested.read_bytes() == _SUB_LOCK.replace(_PYPI_HOST.encode(), _CACHE_PACKAGES.encode())
+        assert seen_git.read_bytes() == _GIT_LOCK
+        assert root_lock.read_bytes() == _UV_LOCK
+        assert nested_lock.read_bytes() == _SUB_LOCK
+        assert git_lock.read_bytes() == _GIT_LOCK
+        build = next(call for call in _recorded_argv(root) if call[0] == "build")
+        assert build[-1] == str(root)
+        assert "--secret" not in build
+        assert not any("uv_config" in arg for arg in build)
+        assert "PIP_INDEX_URL=" + index in build
+        assert not any(path.name.startswith("push-to-acr-uvlock.") for path in scratch.iterdir())
+
+
+def test_uv_lock_restored_when_build_fails_without_classic_fallback(tmp_path):
+    scratch = tmp_path / "scratch-tmp"
+    scratch.mkdir()
+    root = tmp_path / "ctx"
+    root.mkdir()
+    lock = root / "uv.lock"
+    lock.write_bytes(_UV_LOCK)
+    seen = tmp_path / "seen-root"
+    docker = _write_fake_docker(
+        root,
+        "if [ \"$1\" = buildx ] && [ \"$2\" = inspect ]; then exit 0; fi\n"
+        "if [ \"$1\" = buildx ] && [ \"$2\" = build ]; then\n"
+        f"  cp {shlex.quote(str(lock))} {shlex.quote(str(seen))}\n"
+        "  exit 1\n"
+        "fi\n"
+        "if [ \"$1\" = build ]; then exit 0; fi\n",
+    )
+    env = _env(
+        root, docker, LOCAL_REGISTRY="local.example:5001",
+        PIP_INDEX_URL="http://pypi-cache.example:3141/simple/", TMPDIR=str(scratch),
+        PUSH_MAX_ATTEMPTS="1",
+    )
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    _assert_rewritten_lock_bytes(seen.read_bytes())
+    assert lock.read_bytes() == _UV_LOCK
+    recorded = _recorded_argv(root)
+    assert [call[0] if call[0] != "buildx" else " ".join(call[:2]) for call in recorded] == [
+        "buildx inspect", "buildx build",
+    ]
+    assert not any(path.name.startswith("push-to-acr-uvlock.") for path in scratch.iterdir())
+
+
+@pytest.mark.parametrize("index", ["", "http://pypi-cache.example:3141/pypi/"])
+def test_uv_lock_not_rewritten_without_simple_index(tmp_path, index):
+    root = tmp_path / "ctx"
+    root.mkdir()
+    lock = root / "uv.lock"
+    lock.write_bytes(_UV_LOCK)
+    seen = tmp_path / "seen-root"
+    docker = _write_fake_docker(
+        root,
+        "if [ \"$1\" = build ]; then\n"
+        f"  cp {shlex.quote(str(lock))} {shlex.quote(str(seen))}\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$1\" = push ]; then exit 0; fi\n",
+    )
+    overrides = {"PIP_INDEX_URL": index} if index else {}
+    result = subprocess.run(
+        ["bash", str(SCRIPT)], env=_env(root, docker, **overrides), capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert seen.read_bytes() == _UV_LOCK
+    assert lock.read_bytes() == _UV_LOCK
+    if index:
+        assert "skipping uv.lock cache rewrite" in result.stderr
+    else:
+        assert "uv.lock" not in result.stderr
+        assert "uv.lock" not in result.stdout
+
+
+def test_missing_uv_lock_with_cache_index_is_not_an_error(tmp_path):
+    docker = _write_fake_docker(tmp_path, 'if [ "$1" = build ] || [ "$1" = push ]; then exit 0; fi\n')
+    env = _env(tmp_path, docker, PIP_INDEX_URL="http://pypi-cache.example:3141/simple/")
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "skipping uv.lock cache rewrite" not in result.stderr
+    build = next(call for call in _recorded_argv(tmp_path) if call[0] == "build")
+    assert "--secret" not in build
+    assert build[-1] == str(tmp_path)
+
+
+def test_readonly_uv_lock_does_not_fail_the_build(tmp_path):
+    root = tmp_path / "ctx"
+    root.mkdir()
+    lock = root / "uv.lock"
+    lock.write_bytes(_UV_LOCK)
+    lock.chmod(0o444)
+    seen = tmp_path / "seen-root"
+    docker = _write_fake_docker(
+        root,
+        "if [ \"$1\" = build ]; then\n"
+        f"  cp {shlex.quote(str(lock))} {shlex.quote(str(seen))}\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$1\" = push ]; then exit 0; fi\n",
+    )
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env=_env(root, docker, PIP_INDEX_URL="http://pypi-cache.example:3141/simple/"),
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert lock.read_bytes() == _UV_LOCK
+    if os.geteuid() != 0:
+        assert seen.read_bytes() == _UV_LOCK
+        assert "not writable" in result.stderr
+    else:
+        # root can write a mode-444 file; the EXIT trap must still put the original back.
+        _assert_rewritten_lock_bytes(seen.read_bytes())
+
+
+def test_uv_lock_restored_when_build_is_signalled(tmp_path):
+    scratch = tmp_path / "scratch-tmp"
+    scratch.mkdir()
+    root = tmp_path / "ctx"
+    root.mkdir()
+    lock = root / "uv.lock"
+    lock.write_bytes(_UV_LOCK)
+    started = tmp_path / "build-started"
+    docker = _write_fake_docker(
+        root,
+        "if [ \"$1\" = build ]; then\n"
+        f"  cp {shlex.quote(str(lock))} {shlex.quote(str(tmp_path / 'seen-root'))}\n"
+        f"  echo started > {shlex.quote(str(started))}\n"
+        "  sleep 30\n"
+        "fi\n",
+    )
+    proc = subprocess.Popen(
+        ["bash", str(SCRIPT)],
+        env=_env(
+            root, docker, PIP_INDEX_URL="http://pypi-cache.example:3141/simple/",
+            TMPDIR=str(scratch), PUSH_MAX_ATTEMPTS="1",
+        ),
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    )
+    deadline = time.monotonic() + 10
+    while not started.exists():
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"script exited early rc={proc.returncode}\n{out}\n{err}")
+        if time.monotonic() > deadline:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.communicate(timeout=10)
+            raise AssertionError("build did not start")
+        time.sleep(0.05)
+    during = (tmp_path / "seen-root").read_bytes()
+    _assert_rewritten_lock_bytes(during)
+    os.killpg(proc.pid, signal.SIGTERM)
+    proc.communicate(timeout=10)
+    assert proc.returncode != 0
+    assert lock.read_bytes() == _UV_LOCK
+    assert not any(path.name.startswith("push-to-acr-uvlock.") for path in scratch.iterdir())
