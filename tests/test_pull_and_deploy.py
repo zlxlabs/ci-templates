@@ -1149,9 +1149,9 @@ def test_concurrent_same_host_deploys_serialize(tmp_path):
         if event_log.exists() and "enter:A" in event_log.read_text().splitlines():
             break
         time.sleep(0.01)
-    assert event_log.exists() and "enter:A" in event_log.read_text().splitlines(), (
-        "A did not enter critical section before starting B"
-    )
+    lines = event_log.read_text().splitlines() if event_log.exists() else []
+    assert "enter:A" in lines, "A did not enter critical section before starting B"
+    assert "exit:A" not in lines, "A already exited critical section before starting B"
     t2.start()
     t1.join()
     t2.join()
@@ -1310,7 +1310,7 @@ def test_busy_lock_held_defers_untouched(tmp_path):
 
     with open(lock_file, "rb") as fd:
         fcntl.flock(fd, fcntl.LOCK_SH)
-        res = _run(env)
+        res = _run(env, timeout=10)
         assert res.returncode == 3, res.stdout + res.stderr
         log = Path(env["DOCKER_LOG"]).read_text()
         assert "compose up" not in log, log
@@ -1346,12 +1346,15 @@ def test_busy_lock_released_within_budget_deploys(tmp_path):
             assert docker_log.exists() and "pull " in docker_log.read_text(), (
                 "pre-pull did not run before waiting on busy lock"
             )
-            t.join(timeout=0.2)
-            assert t.is_alive(), "deploy should block while busy lock is held"
+            wait_start = time.monotonic()
+            t.join(timeout=1.2)
+            assert t.is_alive(), "deploy should block while busy lock is held past 1s"
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
         t.join(timeout=15)
         assert not t.is_alive(), "deploy script did not finish within 15s"
+    elapsed = time.monotonic() - wait_start
+    assert elapsed >= 1.1, f"deploy did not wait past 1s before lock release: elapsed={elapsed:.2f}s"
     res = results["res"]
     assert res.returncode == 0, res.stdout + res.stderr
 
@@ -1468,7 +1471,7 @@ def test_host_lock_held_past_budget_defers(tmp_path):
     with open(host_lock, "ab") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         start = time.monotonic()
-        res = _run(env)
+        res = _run(env, timeout=10)
         elapsed = time.monotonic() - start
 
     assert res.returncode == 3, res.stdout + res.stderr
