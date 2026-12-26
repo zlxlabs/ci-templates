@@ -177,7 +177,7 @@ def test_busy_lock_timeout_writes_intent_with_whitelist_and_mode_0600(tmp_path):
     """(a)(c)(g) 忙锁 flock -w 超时分支(原 :731)写入意图,白名单逐键、0600、无 webhook 泄漏。"""
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
-        res = _run(env)
+        res = _run(env, timeout=15)
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "busy lock not acquired within budget" in res.stdout
@@ -198,7 +198,7 @@ def test_host_lock_budget_writes_intent(tmp_path):
     """(a) 整机锁占满预算分支(原 :726)同样写入意图。"""
     env = _intent_env(tmp_path, timeout="2")
     with _hold_exclusive(env["HOST_LOCK"]):
-        res = _run(env)
+        res = _run(env, timeout=15)
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "host deploy lock busy through the whole" in res.stdout
@@ -215,14 +215,14 @@ def test_run_number_attempt_monotonic_overwrite_and_supersede(tmp_path):
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "100"
         env["D3_RUN_ATTEMPT"] = "1"
-        first = _run(env)
+        first = _run(env, timeout=15)
         assert first.returncode == 3, first.stdout + first.stderr
         assert "[deploy][evidence] intent: accepted" in first.stdout
         assert _load_intent(env)["run_number"] == 100
         _assert_no_webhook_leak(first, env)
 
         env["D3_RUN_NUMBER"] = "101"
-        newer = _run(env)
+        newer = _run(env, timeout=15)
         assert newer.returncode == 3, newer.stdout + newer.stderr
         assert "[deploy][evidence] intent: accepted" in newer.stdout
         assert _load_intent(env)["run_number"] == 101
@@ -230,7 +230,7 @@ def test_run_number_attempt_monotonic_overwrite_and_supersede(tmp_path):
         _assert_no_webhook_leak(newer, env)
 
         env["D3_RUN_NUMBER"] = "50"
-        older = _run(env)
+        older = _run(env, timeout=15)
         assert older.returncode == 3, older.stdout + older.stderr
         assert "[deploy][evidence] intent: superseded" in older.stdout
         assert "intent: accepted" not in older.stdout
@@ -241,7 +241,7 @@ def test_run_number_attempt_monotonic_overwrite_and_supersede(tmp_path):
 
         env["D3_RUN_NUMBER"] = "101"
         env["D3_RUN_ATTEMPT"] = "2"
-        rerun = _run(env)
+        rerun = _run(env, timeout=15)
         assert rerun.returncode == 3, rerun.stdout + rerun.stderr
         assert "[deploy][evidence] intent: accepted" in rerun.stdout
         final = _load_intent(env)
@@ -272,7 +272,7 @@ def test_accepted_installs_executing_script_bytes(tmp_path):
     """(e) accepted 时安装正在执行的脚本,字节与权限 0700 与源文件相同。"""
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
-        res = _run(env)
+        res = _run(env, timeout=15)
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: accepted" in res.stdout
@@ -295,12 +295,12 @@ def test_superseded_does_not_install_script(tmp_path):
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "200"
-        first = _run(env)
+        first = _run(env, timeout=15)
         assert first.returncode == 3, first.stdout + first.stderr
         kept = _script_path(env)
         kept_bytes = kept.read_bytes()
         env["D3_RUN_NUMBER"] = "50"
-        older = _run(env)
+        older = _run(env, timeout=15)
 
     assert older.returncode == 3, older.stdout + older.stderr
     assert "[deploy][evidence] intent: superseded" in older.stdout
@@ -314,7 +314,7 @@ def test_script_install_failure_emits_write_failed_and_keeps_intent(tmp_path):
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
-        first = _run(env)
+        first = _run(env, timeout=15)
         assert first.returncode == 3, first.stdout + first.stderr
         assert "[deploy][evidence] intent: accepted" in first.stdout
         before = _intent_path(env).read_bytes()
@@ -325,7 +325,7 @@ def test_script_install_failure_emits_write_failed_and_keeps_intent(tmp_path):
         scripts.write_text("not-a-directory\n")
 
         env["D3_RUN_NUMBER"] = "80"
-        second = _run(env)
+        second = _run(env, timeout=15)
         assert second.returncode == 3, second.stdout + second.stderr
         assert "[deploy][evidence] intent: write-failed" in second.stdout
         assert "intent: accepted" not in second.stdout
@@ -340,7 +340,7 @@ def test_intent_dir_not_writable_emits_write_failed(tmp_path):
     blocker = _home(env) / ".d3-converge"
     blocker.write_text("not-a-directory\n")
     with _hold_shared(env["BUSY_LOCK_FILE"]):
-        res = _run(env)
+        res = _run(env, timeout=15)
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "[deploy][evidence] intent: write-failed" in res.stdout
@@ -398,7 +398,7 @@ def test_disabled_does_not_create_d3_converge(tmp_path):
     env = _intent_env(tmp_path)
     env.pop("INTENT_FILE_ENABLED", None)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
-        res = _run(env)
+        res = _run(env, timeout=15)
 
     assert res.returncode == 3, res.stdout + res.stderr
     assert "DEFERRED" in res.stdout
@@ -436,7 +436,7 @@ def test_disabled_without_sibling_script_still_defers(tmp_path):
     script = _copy_script_alone(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         res = subprocess.run(
-            ["bash", str(script)], env=env, capture_output=True, text=True
+            ["bash", str(script)], env=env, capture_output=True, text=True, timeout=15
         )
     assert res.returncode == 3, res.stdout + res.stderr
     assert "DEFERRED" in res.stdout
@@ -467,7 +467,7 @@ def test_intent_lock_waits_then_writes(tmp_path):
         releaser.start()
         try:
             start = time.monotonic()
-            res = _run(env)
+            res = _run(env, timeout=15)
             elapsed = time.monotonic() - start
         finally:
             release.set()
@@ -487,7 +487,7 @@ def test_intent_lock_timeout_emits_write_failed(tmp_path):
     lock = _prepare_intent_lock(env)
     with _hold_shared(env["BUSY_LOCK_FILE"]), _hold_exclusive(str(lock)):
         start = time.monotonic()
-        res = _run(env)
+        res = _run(env, timeout=15)
         elapsed = time.monotonic() - start
 
     assert res.returncode == 3, res.stdout + res.stderr
@@ -507,7 +507,7 @@ def test_concurrent_writes_keep_larger_run_number(tmp_path):
     def worker(run_number: int) -> None:
         child = dict(env)
         child["D3_RUN_NUMBER"] = str(run_number)
-        results[run_number] = _run(child)
+        results[run_number] = _run(child, timeout=15)
 
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         t_small = threading.Thread(target=worker, args=(10,))
@@ -532,12 +532,12 @@ def test_accepted_replace_deletes_old_script(tmp_path):
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
-        first = _run(env)
+        first = _run(env, timeout=15)
         assert first.returncode == 3, first.stdout + first.stderr
         old_path = _script_path(env)
         assert old_path.is_file()
         env["D3_RUN_NUMBER"] = "80"
-        second = _run(env)
+        second = _run(env, timeout=15)
 
     assert second.returncode == 3, second.stdout + second.stderr
     assert "[deploy][evidence] intent: accepted" in second.stdout
@@ -559,7 +559,7 @@ def test_events_unwritable_does_not_replace_intent(tmp_path):
     env = _intent_env(tmp_path)
     with _hold_shared(env["BUSY_LOCK_FILE"]):
         env["D3_RUN_NUMBER"] = "50"
-        first = _run(env)
+        first = _run(env, timeout=15)
         assert first.returncode == 3, first.stdout + first.stderr
         assert "[deploy][evidence] intent: accepted" in first.stdout
         before = _intent_path(env).read_bytes()
@@ -568,7 +568,7 @@ def test_events_unwritable_does_not_replace_intent(tmp_path):
         events.mkdir()
 
         env["D3_RUN_NUMBER"] = "80"
-        second = _run(env)
+        second = _run(env, timeout=15)
         assert second.returncode == 3, second.stdout + second.stderr
         assert "[deploy][evidence] intent: write-failed" in second.stdout
         assert "intent: accepted" not in second.stdout

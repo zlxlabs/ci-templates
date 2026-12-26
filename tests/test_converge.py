@@ -213,7 +213,8 @@ def _event_rows(env: dict) -> list[dict]:
     ]
 
 
-_MKTEMP_PATH_RE = re.compile(r"/tmp\.[A-Za-z0-9]{10}(?=$|[\s/\"'])")
+_MKTEMP_PATH_RE = re.compile(r"^(/\S*)/tmp\.[A-Za-z0-9]{10}$")
+_MKTEMP_FLAG_ARGS = ("-o", "-K")
 
 
 def _curl_argv(env: dict | Path) -> str:
@@ -221,7 +222,17 @@ def _curl_argv(env: dict | Path) -> str:
         path = env / "curl.log" if env.is_dir() else env
     else:
         path = Path(env["_CURL_ARGV"])
-    return _MKTEMP_PATH_RE.sub("/tmp.<mktemp>", path.read_text())
+    out: list[str] = []
+    prev = ""
+    for raw_line in path.read_text().splitlines(keepends=True):
+        body = raw_line.rstrip("\r\n")
+        ending = raw_line[len(body):]
+        if prev in _MKTEMP_FLAG_ARGS and _MKTEMP_PATH_RE.match(body):
+            out.append(_MKTEMP_PATH_RE.sub(r"\1/tmp.<mktemp>", body) + ending)
+        else:
+            out.append(raw_line)
+        prev = body
+    return "".join(out)
 
 
 def _run_count(logs: dict[str, Path]) -> int:
@@ -857,7 +868,7 @@ def test_unreadable_busy_lock_passes_through_with_real_flock(tmp_path):
 
 
 def test_curl_argv_normalizes_mktemp_path_and_preserves_dev_null(tmp_path):
-    """_curl_argv 归一化 mktemp 随机名避免 P0/P1 假红，并保留 /dev/null 与正文标记。"""
+    """_curl_argv 仅归一化 -o/-K 后的 mktemp 独立路径，保留 /dev/null 与正文内容。"""
     log = tmp_path / "curl.argv"
     log.write_text("-o\n/dev/null\n-K\n/tmp/tmp.nYP0Af34we\n")
     argv = _curl_argv({"_CURL_ARGV": str(log)})
@@ -867,11 +878,16 @@ def test_curl_argv_normalizes_mktemp_path_and_preserves_dev_null(tmp_path):
 
     payload_log = tmp_path / "curl-payload.argv"
     payload_log.write_text(
-        '-o\n/tmp/tmp.aP1bc23456\n--data-binary\n{"text":"P0"}\n'
+        '-o\n/tmp/tmp.aP1bc23456\n--data-binary\n{"text":"P0 /tmp/tmp.nYP0Af34we"}\n'
     )
     payload_argv = _curl_argv({"_CURL_ARGV": str(payload_log)})
     assert "P1" not in payload_argv
-    assert '{"text":"P0"}' in payload_argv
+    assert '{"text":"P0 /tmp/tmp.nYP0Af34we"}' in payload_argv
+
+    bare_payload_log = tmp_path / "curl-bare-payload.argv"
+    bare_payload_log.write_text("--data-binary\n/tmp/tmp.nYP0Af34we\n")
+    bare_payload_argv = _curl_argv({"_CURL_ARGV": str(bare_payload_log)})
+    assert bare_payload_argv == "--data-binary\n/tmp/tmp.nYP0Af34we\n"
 
 
 def test_systemd_unit_templates_oneshot_and_timer_interval():
