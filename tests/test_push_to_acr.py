@@ -6,6 +6,7 @@ import shlex
 import signal
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,13 @@ if [ "$1" = info ]; then
   [ ! -f "'''
         + str(tmp_path / "toolchain-unavailable")
         + '''" ] || exit 1
+  if [[ "$3" != '{{.Driver}}' && -f "'''
+        + str(tmp_path / "daemon-mirrors")
+        + '''" ]]; then
+    exec cat "'''
+        + str(tmp_path / "daemon-mirrors")
+        + '''"
+  fi
   echo overlay2; exit 0
 fi
 if [ "$1" = buildx ] && [ "$2" = version ]; then
@@ -580,6 +588,118 @@ if [ "$1" = tag ] || [ "$1" = push ]; then exit 0; fi
         ["push", "local.example:5001/namespace/service:abc123"],
         ["push", "registry.example/namespace/service:abc123"],
     ]
+
+
+@pytest.mark.parametrize("mirror_output", [None, ""])
+def test_builder_without_daemon_mirrors_keeps_original_create_argv(tmp_path, mirror_output):
+    if mirror_output is not None:
+        (tmp_path / "daemon-mirrors").write_text(mirror_output)
+    docker = _write_fake_docker(
+        tmp_path, 'if [[ "$1 $2" == "buildx inspect" ]]; then exit 1; fi\nexit 0\n',
+    )
+    result = subprocess.run(
+        ["bash", str(SCRIPT)], env=_env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001"),
+        text=True, capture_output=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    name = "ci-templates-registry-cache"
+    assert _recorded_argv(tmp_path)[:2] == [
+        ["buildx", "inspect", name],
+        ["buildx", "create", "--name", name, "--driver", "docker-container", "--bootstrap"],
+    ]
+
+
+@pytest.mark.parametrize("create_rc", [0, 17])
+def test_builder_inherits_daemon_mirrors(tmp_path, create_rc):
+    name = "ci-templates-registry-cache"
+    mirror_info = ["info", "--format", r'{{range .RegistryConfig.Mirrors}}{{.}}{{"\n"}}{{end}}']
+    invalid = (
+        "http://user@creds.invalid/", "http://path.invalid/extra",
+        "https://query.invalid?token=fake", 'https://quote.invalid"', "http://white space.invalid",
+        "http://bad-port.invalid:65536", "http://fragment.invalid#x", "https://back\\slash.invalid",
+    )
+    valid = ["http://198.51.100.4:5000/", "http://203.0.113.18:5000/", "https://mirror.example:5000/"]
+    mirrors = tmp_path / "daemon-mirrors"
+    mirrors.write_text("\n".join([valid[0], *invalid, *valid[1:], valid[0].rstrip("/"), ""]))
+    (tmp_path / "builder-inspect").write_text(f"Name: {name}\nDriver: docker-container\n")
+    scratch = tmp_path / "scratch with space"
+    scratch.mkdir()
+    lock = tmp_path / "uv.lock"
+    lock.write_bytes(_UV_LOCK)
+    docker = _write_fake_docker(
+        tmp_path,
+        f'''cd "{tmp_path}"
+case "$1 ${{2:-}}" in
+  'buildx inspect') exec cat builder-inspect ;;
+  'buildx rm') rm builder-inspect; exit 0 ;;
+  'buildx create')
+    shift 2
+    while (($#)); do
+      case "$1" in
+        --config) cp -- "$2" seen-buildkitd.toml; printf '%s' "$2" > config-path; shift ;;
+        --driver-opt)
+          printf 'Driver Options:  image="moby/buildkit:buildx-stable-1" %s="%s"\\n' \\
+            "${{2%%=*}}" "${{2#*=}}" > builder-inspect
+          shift ;;
+      esac
+      shift
+    done
+    exit {create_rc} ;;
+esac
+if [[ "$1 ${{2:-}}" == "buildx build" || "$1" == build ]]; then
+  [[ ! -e config-path || ! -e "$(< config-path)" ]] || exit 99
+  cp uv.lock seen-uv.lock
+fi
+exit 0
+''',
+    )
+    env = _env(tmp_path, docker, LOCAL_REGISTRY="local.example:5001", TMPDIR=str(scratch),
+               PIP_INDEX_URL="http://pypi-cache.example:3141/simple/", PUSH_MAX_ATTEMPTS="1")
+    result = subprocess.run(["bash", str(SCRIPT)], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert mirror_info in _all_recorded_argv(tmp_path)
+    inspect, remove, create, build, *publish = _recorded_argv(tmp_path)
+    assert inspect == ["buildx", "inspect", name]
+    assert remove == ["buildx", "rm", "--keep-state", name]
+    assert create[:7] == ["buildx", "create", "--name", name, "--driver", "docker-container", "--bootstrap"]
+    assert build[:2] == (["buildx", "build"] if not create_rc else ["build", "--provenance=false"])
+    config = Path(create[create.index("--config") + 1])
+    assert config.parent == scratch
+    assert not config.exists()
+    payload = (tmp_path / "seen-buildkitd.toml").read_bytes()
+    assert tomllib.loads(payload.decode()) == {"registry": {
+        "docker.io": {"mirrors": ["198.51.100.4:5000", "203.0.113.18:5000", "mirror.example:5000"]},
+        "198.51.100.4:5000": {"http": True},
+        "203.0.113.18:5000": {"http": True},
+        "mirror.example:5000": {"http": False},
+    }}
+    marker = create[create.index("--driver-opt") + 1]
+    assert marker == f"env.CI_TEMPLATES_MIRRORS_SHA256={hashlib.sha256(payload).hexdigest()}"
+    for value in (*invalid, "user@"):
+        assert value not in result.stdout + result.stderr
+        assert value.encode() not in payload
+    _assert_rewritten_lock_bytes((tmp_path / "seen-uv.lock").read_bytes())
+    assert lock.read_bytes() == _UV_LOCK
+    assert list(scratch.iterdir()) == []
+
+    if create_rc == 0:
+        prior = len(_recorded_argv(tmp_path))
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _recorded_argv(tmp_path)[prior:] == [inspect, build, *publish]
+
+        # Same authority, different transport: the prior fingerprint is stale.
+        mirrors.write_text("\n".join([*valid[:2], valid[2].replace("https://", "http://"), ""]))
+        prior = len(_recorded_argv(tmp_path))
+        result = subprocess.run(["bash", str(SCRIPT)], env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        migrated = _recorded_argv(tmp_path)[prior:]
+        assert migrated[:2] == [inspect, remove]
+        assert migrated[2][:2] == ["buildx", "create"]
+        assert marker not in migrated[2]
+        changed = tomllib.loads((tmp_path / "seen-buildkitd.toml").read_text())
+        assert changed["registry"]["mirror.example:5000"]["http"] is True
+        assert list(scratch.iterdir()) == []
 
 
 def test_buildx_failure_falls_back_to_classic_build(tmp_path):
