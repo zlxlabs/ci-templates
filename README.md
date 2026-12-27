@@ -39,6 +39,7 @@ steps:
 检出触发事件的 commit（分支或 PR），也接受显式指定完整的小写 commit SHA。
 镜像路径只支持工作区根目录、`fetch-depth: '1'` 和 `submodules: 'false'`。
 显式分支名、tag 及默认 tag 事件交给原版 checkout，避免用镜像中的旧引用替代 GitHub 结果。
+镜像复用 Git 对象，宿主脚本仍会向 origin 做浅拉取；它不是离线 checkout。
 
 宿主脚本不可用、超出支持边界、镜像检出失败，或显式设 `bypass-mirror: 'true'`，
 都记录 `MIRROR-CHECKOUT-FALLBACK reason=…` 并将 `ref`、`fetch-depth`、`path`、

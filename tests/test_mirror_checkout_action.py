@@ -63,6 +63,8 @@ fi
         "GITHUB_WORKSPACE": str(tmp_path / "work space"),
         "GITHUB_REF": "refs/heads/feature/ci",
         "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "GITHUB_PATH": str(tmp_path / "github-path"),
+        "GITHUB_ENV": str(tmp_path / "github-env"),
         "RUNNER_TEMP": str(tmp_path / "runner temp"),
         "CALLS": str(tmp_path / "calls"),
         "SOURCE": str(tmp_path / "source"),
@@ -90,10 +92,13 @@ def run_mirror(action, env, **overrides):
     for key, expr in step["env"].items():
         match = re.fullmatch(r"\$\{\{ inputs\.([\w-]+) \}\}", expr)
         step_env[key] = inputs[match[1]]
+    for key in ("GITHUB_PATH", "GITHUB_ENV"):
+        Path(env[key]).touch()
     result = subprocess.run(
         [step["shell"], "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
         cwd=env["GITHUB_WORKSPACE"], env=env | step_env, capture_output=True, text=True, check=True,
     )
+    assert all(Path(env[key]).read_bytes() == b"" for key in ("GITHUB_PATH", "GITHUB_ENV"))
     return Path(env["GITHUB_OUTPUT"]).read_bytes(), result.stdout
 
 
