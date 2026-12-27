@@ -324,14 +324,85 @@ build_classic_docker_image() {
     "${BUILD_CONTEXT}"
 }
 
-# Registry cache build. Only builder init failure falls back to classic docker
-# build. A failing `buildx build` is the real build error and must fail this
-# script; a silent classic rebuild hides it and burns another full build.
-build_registry_cached_image() {
-  CACHE_REF="${LOCAL_REGISTRY}/${ACR_NAMESPACE}/${IMAGE_NAME}:buildcache"
+# Render only validated URL authorities, never raw daemon output. Keep the
+# daemon's priority order; BuildKit can use only one protocol per authority.
+read_buildkit_mirror_config() {
+  "$DOCKER_BIN" info --format '{{range .RegistryConfig.Mirrors}}{{.}}{{"\n"}}{{end}}' 2>/dev/null | python3 -I -c '
+import ipaddress
+import re
+import sys
 
-  if ! "$DOCKER_BIN" buildx inspect "$BUILDER_NAME" >/dev/null 2>&1; then
-    if ! "$DOCKER_BIN" buildx create --name "$BUILDER_NAME" --driver docker-container --bootstrap >/dev/null 2>&1; then
+label = rb"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+pattern = rb"(https?)://(" + label + rb"(?:\." + label + rb")*\.?|\[[0-9a-fA-F:.]+\])"
+url = re.compile(pattern + rb"(?::([0-9]{1,5}))?/?")
+mirrors = {}
+for line in sys.stdin.buffer:
+    match = url.fullmatch(line.rstrip(b"\n"))
+    if not match:
+        continue
+    scheme, host, port = match.groups()
+    if host.startswith(b"["):
+        try:
+            host = f"[{ipaddress.IPv6Address(host[1:-1].decode())}]".encode()
+        except ValueError:
+            continue
+    if port and not 0 < int(port) <= 65535:
+        continue
+    authority = host.decode().lower() + (f":{int(port)}" if port else "")
+    mirrors.setdefault(authority, scheme.decode())
+
+if mirrors:
+    for host, scheme in {"docker.io": None, **mirrors}.items():
+        print(f"[registry.\"{host}\"]")
+        if host == "docker.io":
+            print("mirrors = [" + ", ".join(f"\"{entry}\"" for entry in mirrors) + "]")
+        if scheme is not None:
+            print("http = " + ("true" if scheme == "http" else "false"))
+        print()
+'
+}
+
+# Registry cache build. Only builder creation failure falls back to classic
+# docker build. A failing `buildx build` is the real build error and must fail
+# this script; a silent classic rebuild hides it and burns another full build.
+build_registry_cached_image() (
+  local cache_ref="${LOCAL_REGISTRY}/${ACR_NAMESPACE}/${IMAGE_NAME}:buildcache"
+  local mirror_config builder_info fingerprint config="" create_rc=0
+  local -a create_opts=()
+  local recreate=0
+
+  if ! mirror_config="$(read_buildkit_mirror_config)"; then
+    echo "::error::failed to read Docker daemon registry mirrors" >&2
+    return 1
+  fi
+  if [[ -n "$mirror_config" ]]; then
+    fingerprint="$(printf '%s\n' "$mirror_config" | sha256sum)"
+    fingerprint="${fingerprint%% *}"
+  fi
+  if builder_info="$("$DOCKER_BIN" buildx inspect "$BUILDER_NAME" 2>/dev/null)"; then
+    if [[ -n "$mirror_config" ]] && ! grep -Eq \
+        "^Driver Options:.*[[:blank:]]env\.CI_TEMPLATES_MIRRORS_SHA256=\"${fingerprint}\"([[:blank:]]|$)" <<< "$builder_info"; then
+      "$DOCKER_BIN" buildx rm --keep-state "$BUILDER_NAME"
+      recreate=1
+    fi
+  else
+    recreate=1
+  fi
+  if [[ "$recreate" == 1 ]]; then
+    if [[ -n "$mirror_config" ]]; then
+      config="$(mktemp "${TMPDIR:-/tmp}/push-to-acr-buildkitd.XXXXXX.toml")"
+      # This subshell owns only the TOML; the parent EXIT trap owns uv.lock.
+      trap 'rm -f -- "$config"' EXIT
+      printf '%s\n' "$mirror_config" > "$config"
+      create_opts+=(--config "$config" --driver-opt "env.CI_TEMPLATES_MIRRORS_SHA256=${fingerprint}")
+    fi
+    "$DOCKER_BIN" buildx create --name "$BUILDER_NAME" --driver docker-container --bootstrap \
+      "${create_opts[@]}" >/dev/null 2>&1 || create_rc=$?
+    if [[ -n "$config" ]]; then
+      rm -f -- "$config"
+      trap - EXIT
+    fi
+    if [[ "$create_rc" != 0 ]]; then
       echo "::warning::buildx builder initialization failed; falling back to classic docker build"
       build_classic_docker_image
       return
@@ -345,11 +416,11 @@ build_registry_cached_image() {
     --build-arg "GIT_SHA=${GIT_SHA}" "${cache_build_args[@]}" "${extra_build_options[@]}" \
     -f "${BUILD_CONTEXT}/${DOCKERFILE}" \
     -t "${ACR_IMAGE}:${GIT_SHA}" \
-    --cache-from "type=registry,ref=${CACHE_REF}" \
-    --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
+    --cache-from "type=registry,ref=${cache_ref}" \
+    --cache-to "type=registry,ref=${cache_ref},mode=max,ignore-error=true" \
     --load \
     "${BUILD_CONTEXT}"
-}
+)
 
 print_toolchain_fingerprint
 sha_ref="${ACR_IMAGE}:${GIT_SHA}"
