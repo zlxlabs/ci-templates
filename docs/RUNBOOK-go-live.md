@@ -38,11 +38,12 @@ caller 的触发条件与 `paths-ignore` 取舍见 [README「触发条件与 `pa
 
 **动作**：
 
-1. 找 canary 仓（唯一钉 `@main` 的服务，见 `examples/canary-workflow.yml`）——常驻
-   canary 仓是 `zlxlabs/url-parse-api`，部署主机 n305。
-   **前置**：先确认 canary 自己的构建是绿的。它 2026-08-31 至 09-05 一直红
-   （camoufox 撞 GitHub API 未认证限流），期间本阶段整个跑不了；
-   构建红的时候别往下走，先修构建。
+1. 找 canary 仓（唯一钉 `@main` 的服务，见 `examples/canary-workflow.yml`）。
+   自 2026-12-26 起常驻金丝雀是独立测试仓 `zlxlabs/ci-infra-canary`，部署到
+   `n305:/opt/tools/ci-infra-canary`，不再占用业务仓 `url-parse-api`。
+   **前置**：先确认 canary 自己的构建是绿的。旧常驻 canary `url-parse-api`
+   在 2026-08-31 至 09-05 一直红（camoufox 撞 GitHub API 未认证限流），
+   期间本阶段整个跑不了；构建红的时候别往下走，先修构建。
    推一个低风险变更（哪怕只是加一行注释）触发一次真实 build + deploy。
 2. 等 GitHub Actions 跑完，确认 build → push ACR → SSH 部署 → 健康探针全绿。
 3. 临时把该服务 caller 的 `healthcheck_expect_status` 改成一个明显错误的值
@@ -98,9 +99,13 @@ caller 的触发条件与 `paths-ignore` 取舍见 [README「触发条件与 `pa
 
 **当前钉法**（2026-09-06 逐仓核实远端字节）：
 
-- `zlxlabs/url-parse-api` —— `@main`，常驻 canary，不参与版本 tag。
+- `zlxlabs/url-parse-api` —— `@main`，当时的常驻 canary，不参与版本 tag。
 - **其余 12 个仓 —— 全部 `@v2`。** 2026-09-06 起 `@v2` 是会动的 tag，见下节。
 - `@v1` —— **已无使用者**，冻结在 `83b231b`（2026-08-14），仅作历史锚点保留。
+
+**2026-12-26 起**：常驻 `@main` 金丝雀从业务仓 `zlxlabs/url-parse-api` 换成独立测试仓
+`zlxlabs/ci-infra-canary`（部署到 `n305:/opt/tools/ci-infra-canary`）。上表是
+2026-09-06 的快照，不是现在的观察位。
 
 2026-09-06 之前有 3 个仓掉队（`one_translate_tts`、`shoplazza-capabilities` 停在 `@v1`，
 `live-recorder` 钉着 `597641a2`，比 `v1` 还老 68 个 commit），当天已全部收敛到 `@v2`。
@@ -122,10 +127,14 @@ caller 的触发条件与 `paths-ignore` 取舍见 [README「触发条件与 `pa
 
 ```
 改动合并到 main
-  → canary（url-parse-api，钉 @main）先吃到并真实部署
+  → canary（ci-infra-canary，钉 @main）先吃到并真实部署
   → 确认它绿
   → git tag -f v2 <main sha> && git push -f origin v2      ← 显式推广动作
 ```
+
+自 2026-12-26 起常驻 `@main` 金丝雀是独立测试仓 `zlxlabs/ci-infra-canary`
+（部署到 `n305:/opt/tools/ci-infra-canary`），不再占用业务仓 `url-parse-api`。
+2026-12-26 之前的执行记录里，canary 仍是 `url-parse-api`。
 
 **被动升级 ≠ 自动升级。** 移动 tag 是一个人为的推广动作，只是成本从「改 N 个仓的文件」
 降到一条命令。canary 的全部价值来自「主干落地」与「移动 tag」之间那段观察时间——
@@ -426,6 +435,10 @@ ci-templates#95：忙锁延期（rc=3）后「要部署这个版本」的意图�
 一步核一步，顺序不可换；agent 不代替人移动 v2 或改 caller。**
 
 ### 5.1 canary 零回归验证（未开启 deferred_deploy）
+
+> 2026-12-26 起再做本步零回归时，对象改为 `zlxlabs/ci-infra-canary`
+> （`n305:/opt/tools/ci-infra-canary`，钉 `@main`）。下面步骤原文与执行记录
+> 保留 2026-11-21 当时的 canary `url-parse-api`。
 
 1. canary（`zlxlabs/url-parse-api`，钉 `@main`）**不开** `deferred_deploy`，推一个
    低风险变更触发一次真实部署。
