@@ -18,14 +18,18 @@ SCRIPT = REPO_ROOT / "scripts" / "pull_and_deploy.sh"
 
 REQUIRED_SECRETS = {
     "ACR_USERNAME", "ACR_PASSWORD", "SSH_DEPLOY_KEY", "KNOWN_HOSTS",
-    "TS_AUTHKEY",          # runner 入 Tailscale 连内网目标机
-    "CI_TEMPLATES_PAT",    # 只读 PAT,checkout private ci-templates 的部署脚本
 }
-# 长期可选(#46,不是过渡期):webhook 2026-09-06 从 vars 迁到 secrets——vars 不被 Actions
-# 打码,当时每次部署都把完整 URL 写进日志。之所以不设成必需:shoplazza-capabilities
-# 合法地没有 webhook,它的 caller 传的表达式求值为空串,必需会让那个仓卡在 workflow 校验上。
-# 取不到值时由 gate notify action 打 `notify-skipped` warning 跳过,不影响部署结论。
-OPTIONAL_SECRETS = {"FEISHU_CI_WEBHOOK"}
+# TS_AUTHKEY: 只在 inputs.runner == 'hosted' 时入 tailnet。self 模式宿主机已在
+# tailnet,自托管 caller(ci-infra-canary)不必配置;空值由 hosted 路径前置步骤
+# fail-fast(见 test_ts_authkey_and_pat_are_optional_and_hosted_path_fails_fast_without_authkey)。
+# CI_TEMPLATES_PAT: 仓库公开后 checkout 不再消费。键名保留,现有 caller 仍可显式
+# 传递;required: false 让未配置该历史密钥的仓通过静态校验。禁止删键。
+# FEISHU_CI_WEBHOOK: 长期可选(#46,不是过渡期)。webhook 2026-09-06 从 vars 迁到
+# secrets——vars 不被 Actions 打码,当时每次部署都把完整 URL 写进日志。之所以不设成
+# 必需:shoplazza-capabilities 合法地没有 webhook,它的 caller 传的表达式求值为空串,
+# 必需会让那个仓卡在 workflow 校验上。取不到值时由 gate notify action 打
+# `notify-skipped` warning 跳过,不影响部署结论。
+OPTIONAL_SECRETS = {"TS_AUTHKEY", "CI_TEMPLATES_PAT", "FEISHU_CI_WEBHOOK"}
 EXPECTED_SECRETS = REQUIRED_SECRETS | OPTIONAL_SECRETS
 
 PINNED_ACTIONS = {
@@ -153,11 +157,11 @@ def test_ci_templates_checkout_does_not_pass_dead_pat_token():
     # 无效 token 的请求即使对公开仓 GitHub 也回 401,git 转而要求交互输入用户名,
     # canary 实跑(run 30094192249)直接炸在
     # "could not read Username ... terminal prompts disabled"。公开仓 checkout
-    # 不需要任何 token,默认 github.token 就够。CI_TEMPLATES_PAT 仍保留在
-    # workflow_call 的 secrets 契约里(全舰队 caller 仍显式传它,见
-    # test_secrets_declared_explicitly_not_inherited),只是这一步不再消费它——
-    # 立即从契约摘除会打破所有 caller 的显式传递校验,留到 v2 大版本一起摘
-    # (见 docs/BACKLOG.md)。
+    # 不需要任何 token,默认 github.token 就够。CI_TEMPLATES_PAT 键名仍留在
+    # workflow_call 的 secrets 契约里(现有 caller 还在显式传它,见
+    # test_secrets_declared_explicitly_not_inherited),required 已是 false:
+    # 未配置该历史密钥的自托管仓不再被静态校验拦住。删键会让仍传递它的
+    # caller 校验失败,所以只放开 required,不摘键。
     text = WORKFLOW.read_text()
     assert "token: ${{ secrets.CI_TEMPLATES_PAT }}" not in text, (
         "the ci-templates checkout step must not pass the dead PAT token — "
@@ -188,6 +192,54 @@ def test_secrets_declared_explicitly_not_inherited():
             f"{name} required must be {want} "
             f"(必需组不得被标成可选;可选组的理由见 OPTIONAL_SECRETS 上方注释)"
         )
+
+
+def test_ts_authkey_and_pat_are_optional_and_hosted_path_fails_fast_without_authkey():
+    # required: false 让不配置这两个历史密钥的自托管 caller 通过静态校验。
+    # hosted 仍必须有 TS_AUTHKEY:空值在 Connect to Tailscale 之前 fail-fast,
+    # 且 secret 只经 env: 传入,不拼进 run: 文本。
+    _, trigger = _load()
+    secrets = trigger["workflow_call"]["secrets"]
+    for name in ("TS_AUTHKEY", "CI_TEMPLATES_PAT"):
+        assert name in secrets, name
+        assert secrets[name].get("required") is False, (
+            f"{name} must stay declared but required: false"
+        )
+
+    raw, _ = _load()
+    steps = raw["jobs"]["build-deploy"]["steps"]
+    names = [step.get("name") for step in steps]
+    connect_at = names.index("Connect to Tailscale")
+    guard = steps[connect_at - 1]
+    connect = steps[connect_at]
+    assert guard.get("if") == "inputs.runner == 'hosted'"
+    assert connect.get("if") == guard.get("if")
+    assert guard["env"]["TS_AUTHKEY"] == "${{ secrets.TS_AUTHKEY }}"
+    run = guard["run"]
+    assert "${{ secrets." not in run
+    assert "${{ secrets.TS_AUTHKEY }}" not in run
+    assert "::error::missing TS_AUTHKEY for hosted runner" in run
+    assert "exit 1" in run
+
+    missing = subprocess.run(
+        ["bash", "-c", run],
+        text=True,
+        capture_output=True,
+        env=os.environ | {"TS_AUTHKEY": ""},
+        check=False,
+    )
+    assert missing.returncode == 1, missing.stderr
+    assert "missing TS_AUTHKEY for hosted runner" in missing.stdout
+
+    present = subprocess.run(
+        ["bash", "-c", run],
+        text=True,
+        capture_output=True,
+        env=os.environ | {"TS_AUTHKEY": "tskey-auth-not-a-real-secret"},
+        check=False,
+    )
+    assert present.returncode == 0, present.stderr
+    assert "missing TS_AUTHKEY for hosted runner" not in present.stdout
 
 
 def test_ssh_has_keepalive_and_retry():

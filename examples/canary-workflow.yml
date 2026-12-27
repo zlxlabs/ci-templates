@@ -1,5 +1,10 @@
 # Canary caller — ONE low-stakes service rides @main to vet ci-templates changes
 # before the v1 tag is moved. Same as caller-workflow.yml but pinned @main.
+# 自 2026-12-26 起常驻 @main 金丝雀是独立测试仓 zlxlabs/ci-infra-canary
+# （部署到 n305:/opt/tools/ci-infra-canary），不再占用业务仓 url-parse-api。
+# 默认 runner: self。TS_AUTHKEY 与 CI_TEMPLATES_PAT 在 self 下可省略：
+# TS_AUTHKEY 只在 runner: hosted 入 tailnet 时必需；CI_TEMPLATES_PAT 已无消费点。
+# 下面两行仍显式传递，兼容仍配置了这两个历史密钥的 caller。
 name: deploy-canary
 on:
   push:
@@ -22,5 +27,5 @@ jobs:
       ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
       SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
       KNOWN_HOSTS: ${{ secrets.KNOWN_HOSTS }}
-      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}             # runner joins tailnet to reach the internal host
-      CI_TEMPLATES_PAT: ${{ secrets.CI_TEMPLATES_PAT }} # repo is public now; kept but unused this version, any placeholder value works
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}             # self 可省略；仅 hosted 入 tailnet 时必需
+      CI_TEMPLATES_PAT: ${{ secrets.CI_TEMPLATES_PAT }} # self 可省略；仓库已公开，本版本不消费

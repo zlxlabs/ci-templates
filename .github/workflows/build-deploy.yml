@@ -148,10 +148,15 @@ on:
         required: true
       KNOWN_HOSTS:
         required: true
+      # 仅 inputs.runner == 'hosted' 时入 tailnet。self 模式宿主机已在 tailnet,
+      # 自托管 caller(如 ci-infra-canary)不必配置。required: false 让这些 caller
+      # 通过静态校验;hosted 且值为空时,Connect to Tailscale 前的步骤 fail-fast。
       TS_AUTHKEY:
-        required: true
+        required: false
+      # 仓库公开后 checkout 不再消费。键名保留,现有 caller 仍可显式传递;
+      # required: false,未配置该历史密钥的仓不再卡在 workflow 静态校验。
       CI_TEMPLATES_PAT:
-        required: true
+        required: false
       # 飞书告警 webhook。2026-09-06(#46) 从 repo variable 迁到 secret：
       # vars 不被 Actions 打码,当时每个仓每次部署的日志里都躺着一份完整可用的 webhook URL。
       # required: false 是**长期**设置,不是过渡期——shoplazza-capabilities 合法地没有 webhook,
@@ -201,7 +206,9 @@ jobs:
         # 不再需要 PAT——CI_TEMPLATES_PAT 在仓库转移到 org 后已失效,带无效 token
         # 反而会被 GitHub 拒成 401,git 转而要交互输入用户名,在 runner 上直接炸掉
         # (canary run 30094192249 实录)。secrets 契约仍保留 CI_TEMPLATES_PAT
-        # required(全舰队 caller 还在显式传它),只是这一步不再消费,留到 v2 一起摘。
+        # 键名(现有 caller 还在显式传它),required: false,未配置该历史密钥的
+        # 自托管仓不再被静态校验拦住。这一步不再消费。不删键,免得仍显式传递
+        # 它的 caller 被 workflow 校验拒绝。
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: zlxlabs/ci-templates
@@ -286,6 +293,16 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           LOCAL_REGISTRY: ${{ steps.resolve_registry.outputs.local_registry }}
         run: bash "$RUNNER_TEMP/ci-templates/scripts/push_to_acr.sh"
+
+      - name: Require TS_AUTHKEY for hosted runner
+        # self 整段跳过:TS_AUTHKEY 可省略。hosted 才把 authkey 交给下一步
+        # tailscale action;空值在这里 fail-fast,避免 action 拿到空 key 后行为含糊。
+        # secret 只经 env: 进入,run: 文本不拼 ${{ secrets.* }}。
+        if: inputs.runner == 'hosted'
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          [ -n "$TS_AUTHKEY" ] || { echo '::error::missing TS_AUTHKEY for hosted runner'; exit 1; }
 
       - name: Connect to Tailscale
         # runner 临时入 tailnet(ephemeral 节点,job 结束自动下线),才能 SSH 到内网 100.x 目标机。
