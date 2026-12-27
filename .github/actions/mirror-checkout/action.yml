@@ -70,11 +70,13 @@ runs:
           bash "$prewarm" || fallback prewarm-failed
 
         git config --global --add safe.directory "$GITHUB_WORKSPACE" || fallback safe-directory
-        # The host helper leaves HEAD detached, even for a branch-triggered run.
+        # Restore the local branch at the event SHA, never at a mutable remote ref.
         if [[ "$event_ref" == refs/heads/* ]]; then
           branch="${event_ref#refs/heads/}"
-          GIT_LFS_SKIP_SMUDGE=1 git -C "$GITHUB_WORKSPACE" checkout --quiet -B "$branch" "refs/remotes/origin/$branch" || fallback branch-checkout
+          GIT_LFS_SKIP_SMUDGE=1 git -C "$GITHUB_WORKSPACE" checkout --quiet -B "$branch" "$sha" || fallback branch-checkout
         fi
+        actual_sha=$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD) || fallback head-mismatch
+        [[ "$actual_sha" == "$sha" ]] || fallback head-mismatch
 
         if [[ "$MIRROR_PERSIST" == true ]]; then
           # Runner temp is cleared at job teardown; only its path is stored in the repo.

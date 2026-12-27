@@ -44,9 +44,9 @@ if [[ ${PREWARM_FAIL:-} ]]; then
   exit 7
 fi
 git clone -q --no-local "$SOURCE" "$GITHUB_WORKSPACE"
-git -C "$GITHUB_WORKSPACE" checkout -q --detach "$GATE_CHECKOUT_REF"
+git -C "$GITHUB_WORKSPACE" checkout -q --detach "${PREWARM_HEAD:-$GATE_CHECKOUT_REF}"
 if [[ "$GITHUB_REF" == refs/heads/* ]]; then
-  git -C "$GITHUB_WORKSPACE" update-ref "refs/remotes/origin/${GITHUB_REF#refs/heads/}" "$GATE_CHECKOUT_REF"
+  git -C "$GITHUB_WORKSPACE" update-ref "refs/remotes/origin/${GITHUB_REF#refs/heads/}" "${PREWARM_REMOTE_TIP:-$GATE_CHECKOUT_REF}"
 fi
 """)
     prewarm.chmod(0o755)
@@ -136,6 +136,32 @@ def test_mirror_hit_uses_exact_commit_and_scope(action, host, ref_kind):
     )
     assert git("config", "--global", "--get-all", "safe.directory") == workspace
     assert "extraheader" not in Path(workspace, ".git/config").read_text()
+    assert not list(Path(env["RUNNER_TEMP"]).iterdir())
+
+
+def test_branch_checkout_stays_at_target_when_remote_branch_is_ahead(action, host):
+    env, git, _ = host
+    remote_tip = env["PREWARM_REMOTE_TIP"] = git("rev-parse", "HEAD")
+    target = env["GITHUB_SHA"] = git("rev-parse", "HEAD^")
+    output, log = run_mirror(action, env, **{"persist-credentials": "false"})
+
+    assert output == b"hit=true\n"
+    assert "MIRROR-CHECKOUT-FALLBACK" not in log
+    workspace = env["GITHUB_WORKSPACE"]
+    assert git("rev-parse", "refs/remotes/origin/feature/ci", cwd=workspace) == remote_tip
+    assert git("symbolic-ref", "HEAD", cwd=workspace) == "refs/heads/feature/ci"
+    assert git("rev-parse", "HEAD", cwd=workspace) == target
+
+
+def test_inexact_detached_checkout_falls_back(action, host):
+    env, git, _ = host
+    env["GITHUB_REF"] = "refs/pull/31/merge"
+    wrong_sha = env["PREWARM_HEAD"] = git("rev-parse", "HEAD^")
+    output, log = run_mirror(action, env)
+
+    assert git("rev-parse", "HEAD", cwd=env["GITHUB_WORKSPACE"]) == wrong_sha
+    assert output == b"hit=false\n"
+    assert log.splitlines() == ["MIRROR-CHECKOUT-FALLBACK reason=head-mismatch"]
     assert not list(Path(env["RUNNER_TEMP"]).iterdir())
 
 
