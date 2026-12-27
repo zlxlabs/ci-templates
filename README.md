@@ -24,6 +24,31 @@ examples/
 tests/                  # pytest（部署逻辑 + workflow 契约）
 ```
 
+## 显式使用宿主 Git 镜像
+
+在需要检出调用方仓库的 job 中，用下面这一步替代 `actions/checkout`。它适合作为
+工作区的首次检出；宿主脚本尝试检出时会清理工作区，不要在前面的步骤把产物放在这里。
+
+```yaml
+steps:
+  - uses: zlxlabs/ci-templates/.github/actions/mirror-checkout@v2
+```
+
+`@v2` 示例在本动作随版本推广后可用；推广前先钉合并后的 `@main` 做 canary。
+默认尝试用 `${GATE_HUB_DIR:-/opt/gate-hub}/scripts/ci/canary-checkout-prewarm.sh`
+检出触发事件的 commit（分支或 PR），也接受显式指定完整的小写 commit SHA。
+镜像路径只支持工作区根目录、`fetch-depth: '1'` 和 `submodules: 'false'`。
+显式分支名、tag 及默认 tag 事件交给原版 checkout，避免用镜像中的旧引用替代 GitHub 结果。
+镜像复用 Git 对象，宿主脚本仍会向 origin 做浅拉取；它不是离线 checkout。
+
+宿主脚本不可用、超出支持边界、镜像检出失败，或显式设 `bypass-mirror: 'true'`，
+都记录 `MIRROR-CHECKOUT-FALLBACK reason=…` 并将 `ref`、`fetch-depth`、`path`、
+`token`、`persist-credentials`、`submodules` 原样交给固定 SHA 的 `actions/checkout`。
+兜底检出本身失败仍正常报错。镜像成功后把工作区加入 Git 的 `safe.directory`；
+默认凭据通过 runner 临时目录中的文件供本 job 的后续 Git 命令使用，不把 token 留在仓库
+`.git/config` 中。无需后续认证时用 `persist-credentials: 'false'`。动作不替换 Git，
+也不修改后续步骤的 `PATH` 或 `BASH_ENV`。
+
 ## 多镜像原子发布（release lane）
 
 需要让 frontend、backend 等镜像一起切换的服务调用

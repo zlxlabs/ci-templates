@@ -1,0 +1,101 @@
+name: Mirror checkout
+description: Check out the calling repository via the runner's Git mirror when supported.
+inputs:
+  ref:
+    description: Branch, tag, or SHA to check out; empty uses the triggering ref and SHA.
+    default: ''
+  fetch-depth:
+    description: Number of commits to fetch; zero fetches all history.
+    default: '1'
+  path:
+    description: Relative path under GITHUB_WORKSPACE for the checkout.
+    default: ''
+  token:
+    description: Token used to fetch the calling repository.
+    default: ${{ github.token }}
+  persist-credentials:
+    description: Allow later Git commands in this job to use the token.
+    default: 'true'
+  submodules:
+    description: Whether to check out submodules (false, true, or recursive).
+    default: 'false'
+  bypass-mirror:
+    description: Force the native actions/checkout path.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Try host mirror
+      id: mirror
+      shell: bash
+      env:
+        MIRROR_BYPASS: ${{ inputs.bypass-mirror }}
+        MIRROR_DEPTH: ${{ inputs.fetch-depth }}
+        MIRROR_PATH: ${{ inputs.path }}
+        MIRROR_PERSIST: ${{ inputs.persist-credentials }}
+        MIRROR_REF: ${{ inputs.ref }}
+        MIRROR_SUBMODULES: ${{ inputs.submodules }}
+        GATE_GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        fallback() {
+          printf 'MIRROR-CHECKOUT-FALLBACK reason=%s\n' "$1"
+          printf 'hit=false\n' >> "$GITHUB_OUTPUT"
+          exit 0
+        }
+
+        [[ "$MIRROR_BYPASS" != true ]] || fallback bypass
+        [[ "$MIRROR_DEPTH" == 1 ]] || fallback fetch-depth
+        [[ -z "$MIRROR_PATH" ]] || fallback path
+        [[ "$MIRROR_SUBMODULES" == false ]] || fallback submodules
+        [[ "$MIRROR_PERSIST" == true || "$MIRROR_PERSIST" == false ]] || fallback persist-credentials
+        prewarm="${GATE_HUB_DIR:-/opt/gate-hub}/scripts/ci/canary-checkout-prewarm.sh"
+        [[ -f "$prewarm" && -r "$prewarm" && -x "$prewarm" ]] || fallback script-unavailable
+
+        event_ref=''
+        if [[ -z "$MIRROR_REF" ]]; then
+          case "${GITHUB_REF:-}" in
+            refs/heads/*|refs/pull/*) event_ref="$GITHUB_REF" ;;
+            *) fallback ref ;;
+          esac
+        fi
+        # Never let a mutable ref resolve to an older commit in a warm mirror.
+        sha="${MIRROR_REF:-${GITHUB_SHA:-}}"
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fallback ref
+
+        # Use the caller's repo/workspace, not any inherited canary overrides.
+        # Do not let the host script leave reusable credentials in .git/config.
+        GATE_CHECKOUT_REPOSITORY="$GITHUB_REPOSITORY" GATE_CHECKOUT_PATH='' \
+          GATE_CHECKOUT_REF="$sha" GITHUB_REF="$event_ref" \
+          GATE_CHECKOUT_PERSIST_CREDENTIALS=false GIT_LFS_SKIP_SMUDGE=1 \
+          bash "$prewarm" || fallback prewarm-failed
+
+        git config --global --add safe.directory "$GITHUB_WORKSPACE" || fallback safe-directory
+        # Restore the local branch at the event SHA, never at a mutable remote ref.
+        if [[ "$event_ref" == refs/heads/* ]]; then
+          branch="${event_ref#refs/heads/}"
+          GIT_LFS_SKIP_SMUDGE=1 git -C "$GITHUB_WORKSPACE" checkout --quiet -B "$branch" "$sha" || fallback branch-checkout
+        fi
+        actual_sha=$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD) || fallback head-mismatch
+        [[ "$actual_sha" == "$sha" ]] || fallback head-mismatch
+
+        if [[ "$MIRROR_PERSIST" == true ]]; then
+          # Runner temp is cleared at job teardown; only its path is stored in the repo.
+          [[ -n "${RUNNER_TEMP:-}" ]] || fallback credentials
+          auth_file=$(mktemp "$RUNNER_TEMP/mirror-checkout-auth.XXXXXX") || fallback credentials
+          auth=$(printf 'x-access-token:%s' "$GATE_GITHUB_TOKEN" | base64 | tr -d '\n') || fallback credentials
+          printf '::add-mask::%s\n' "$auth"
+          server_url="${GITHUB_SERVER_URL:-https://github.com}"
+          git config --file "$auth_file" "http.${server_url%/}/.extraheader" "AUTHORIZATION: basic $auth" || fallback credentials
+          git -C "$GITHUB_WORKSPACE" config --local --add include.path "$auth_file" || fallback credentials
+        fi
+        printf 'hit=true\n' >> "$GITHUB_OUTPUT"
+    - name: Check out with actions/checkout
+      if: steps.mirror.outputs.hit != 'true'
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        ref: ${{ inputs.ref }}
+        fetch-depth: ${{ inputs.fetch-depth }}
+        path: ${{ inputs.path }}
+        token: ${{ inputs.token }}
+        persist-credentials: ${{ inputs.persist-credentials }}
+        submodules: ${{ inputs.submodules }}
