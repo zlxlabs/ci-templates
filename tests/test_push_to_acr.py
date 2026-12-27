@@ -614,7 +614,7 @@ def test_builder_inherits_daemon_mirrors(tmp_path, create_rc):
     name = "ci-templates-registry-cache"
     mirror_info = ["info", "--format", r'{{range .RegistryConfig.Mirrors}}{{.}}{{"\n"}}{{end}}']
     invalid = (
-        "http://user:fake-password@creds.invalid/", "http://path.invalid/extra",
+        "http://user@creds.invalid/", "http://path.invalid/extra",
         "https://query.invalid?token=fake", 'https://quote.invalid"', "http://white space.invalid",
         "http://bad-port.invalid:65536", "http://fragment.invalid#x", "https://back\\slash.invalid",
     )
@@ -675,7 +675,7 @@ exit 0
     }}
     marker = create[create.index("--driver-opt") + 1]
     assert marker == f"env.CI_TEMPLATES_MIRRORS_SHA256={hashlib.sha256(payload).hexdigest()}"
-    for value in (*invalid, "fake-password"):
+    for value in (*invalid, "user@"):
         assert value not in result.stdout + result.stderr
         assert value.encode() not in payload
     _assert_rewritten_lock_bytes((tmp_path / "seen-uv.lock").read_bytes())
