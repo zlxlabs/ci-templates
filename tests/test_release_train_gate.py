@@ -23,7 +23,7 @@ SHA = 'a' * 40
     ([], '', 'false', 'false\nreason=no_green_run'),
     ([], '', 'true', 'true\nreason=forced_dispatch'),
 ])
-def test_selection(tmp_path, monkeypatch, runs, tag, force, expected):
+def test_selection(tmp_path, monkeypatch, capsys, runs, tag, force, expected):
     output = tmp_path / 'output'
     env = {'GITHUB_SHA': SHA, 'FORCE_DEPLOY': force, 'HOST': 'host', 'SSH_USER': 'deploy',
            'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': 'ci.yml', 'BRANCH': 'main',
@@ -40,14 +40,18 @@ def test_selection(tmp_path, monkeypatch, runs, tag, force, expected):
     assert lines[2] == expected.split('\n')[1]
     assert lines[1] == 'target_sha=' + (SHA if lines[0].endswith('true') else '')
     assert ssh.called == (bool(runs) and force == 'false')
+    assert 'release_train_unverified_head' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('tag,status,expected,warning', [
-    ('', None, 'new_green_sha', False),
+@pytest.mark.parametrize('tag,status,expected,ahead_warning', [
+    ('', None, 'unverified_head', False),
     (SHA[:12], None, 'already_deployed', False),
+    (SHA, None, 'already_deployed', False),
     ('b' * 12, 'behind', 'already_deployed', True),
+    ('b' * 12, 'identical', 'already_deployed', False),
+    ('b' * 12, 'ahead', 'unverified_head', False),
 ])
-def test_empty_verify_workflow(tmp_path, monkeypatch, capsys, tag, status, expected, warning):
+def test_empty_verify_workflow(tmp_path, monkeypatch, capsys, tag, status, expected, ahead_warning):
     env = {'GITHUB_SHA': SHA, 'FORCE_DEPLOY': 'false', 'HOST': 'host', 'SSH_USER': 'deploy',
            'DEPLOY_DIR': '/srv/app', 'VERIFY_WORKFLOW': '', 'BRANCH': 'main',
            'GITHUB_REPOSITORY': 'org/repo', 'GITHUB_TOKEN': 'token', 'GITHUB_OUTPUT': str(tmp_path / 'out')}
@@ -60,8 +64,11 @@ def test_empty_verify_workflow(tmp_path, monkeypatch, capsys, tag, status, expec
         assert train.main() == 0
         assert ssh.call_count == 1
         assert api.call_count == (1 if status else 0)
-    assert (tmp_path / 'out').read_text() == f"should_deploy={'true' if expected == 'new_green_sha' else 'false'}\ntarget_sha={SHA if expected == 'new_green_sha' else ''}\nreason={expected}\n"
-    assert ('release_train_deployed_ahead_of_green' in capsys.readouterr().out) == warning
+    deploy = expected == 'unverified_head'
+    assert (tmp_path / 'out').read_text() == f"should_deploy={'true' if deploy else 'false'}\ntarget_sha={SHA if deploy else ''}\nreason={expected}\n"
+    captured = capsys.readouterr().out
+    assert ('release_train_deployed_ahead_of_green' in captured) == ahead_warning
+    assert ('release_train_unverified_head' in captured) == deploy
 
 
 def test_failures_and_old_green(tmp_path, monkeypatch, capsys):
@@ -121,6 +128,7 @@ def test_deployed_relationship(tmp_path, monkeypatch, capsys, tag, status, expec
         assert train.main() == (0 if expected else 1)
     captured = capsys.readouterr()
     assert ('release_train_deployed_ahead_of_green' in captured.out) == warning
+    assert 'release_train_unverified_head' not in captured.out
     if expected:
         assert (tmp_path / 'out').read_text() == f"should_deploy={'true' if expected == 'new_green_sha' else 'false'}\ntarget_sha={SHA if expected == 'new_green_sha' else ''}\nreason={expected}\n"
     else:

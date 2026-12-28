@@ -43,7 +43,8 @@ def main():
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)['status']
 
-        if not env['VERIFY_WORKFLOW']:
+        verified = bool(env['VERIFY_WORKFLOW'])
+        if not verified:
             green = sha
         else:
             query = urllib.parse.urlencode({'branch': env['BRANCH'], 'event': 'push', 'status': 'completed', 'per_page': 20})
@@ -77,6 +78,7 @@ def main():
         else:
             if green != sha:
                 print('::warning::release_train_head_not_green')
+            deploy_reason = 'new_green_sha' if verified else 'unverified_head'
             path = env['DEPLOY_DIR'].rstrip('/') + '/.deploy-state/last_good_tag'
             state = env['DEPLOY_DIR'].rstrip('/') + '/.deploy-state'
             command = f"if [ ! -d '{env['DEPLOY_DIR']}' ] || [ ! -x '{env['DEPLOY_DIR']}' ]; then exit 1; elif [ -e '{state}' ] && {{ [ ! -d '{state}' ] || [ ! -x '{state}' ] || [ ! -r '{state}' ]; }}; then exit 1; elif [ -e '{path}' ]; then cat -- '{path}'; fi"
@@ -86,7 +88,7 @@ def main():
                 print('::error::release_train_host_check_failed', file=sys.stderr)
                 return 1
             if not tag:
-                result = ('true', green, 'new_green_sha')
+                result = ('true', green, deploy_reason)
             elif not re.fullmatch(r'[0-9a-f]{12,40}', tag):
                 print('::error::release_train_compare_failed', file=sys.stderr)
                 return 1
@@ -102,7 +104,9 @@ def main():
                     return 1
                 if status == 'behind':
                     print('::warning::release_train_deployed_ahead_of_green')
-                result = ('true', green, 'new_green_sha') if status == 'ahead' else ('false', '', 'already_deployed')
+                result = ('true', green, deploy_reason) if status == 'ahead' else ('false', '', 'already_deployed')
+    if result[2] == 'unverified_head':
+        print('::warning::release_train_unverified_head')
     with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         for key, value in zip(('should_deploy', 'target_sha', 'reason'), result):
             output.write(f'{key}={value}\n')
