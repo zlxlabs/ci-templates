@@ -8,8 +8,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate.yml"
 
 
+def _workflow():
+    return yaml.safe_load(WORKFLOW.read_text())
+
+
 def _jobs():
-    return yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    return _workflow()["jobs"]
+
+
+def _pull_request_trigger():
+    data = _workflow()
+    event = data["on"] if "on" in data else data[True]
+    return event["pull_request"]
 
 
 def test_gate_uses_gate_v2_at_main():
@@ -31,3 +41,13 @@ def test_gate_tier_matches_agents_risk_tier():
 
 def test_gate_has_no_tested_evidence_job():
     assert "tested-evidence" not in _jobs()
+
+
+def test_gate_pull_request_has_no_paths_ignore():
+    # Re-adding paths-ignore skips the whole gate run on doc-only PRs.
+    assert "paths-ignore" not in _pull_request_trigger()
+
+
+def test_gate_review_exempt_paths_is_docs_only():
+    # A wildcard such as **.md voids the whole declaration (still review).
+    assert _jobs()["gate"]["with"]["review_exempt_paths"] == "docs/**\n"

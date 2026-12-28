@@ -4,9 +4,6 @@ name: gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
 
 permissions:
   actions: read
@@ -20,6 +17,11 @@ jobs:
       tier: internal
       runner: self
       has_ui: false
+      # 模型腿按此跳过、quality 照跑。**.md 不能写入：通配条目会作废整段声明
+      # （classify_pr_reviewable_paths）。根目录 *.md 不豁免（AGENTS.md / README 是规则源，
+      # 测试会读 AGENTS.md）。纯文档 PR 仍触发 gate，不再因 paths-ignore 缺席。
+      review_exempt_paths: |
+        docs/**
     secrets:
       FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}
       # 透传本仓仓级 Silo 凭据（公开仓拿不到 org 级，见 gate-hub#2668）
